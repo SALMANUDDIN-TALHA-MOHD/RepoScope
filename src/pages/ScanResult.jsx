@@ -1,5 +1,7 @@
 import { useState, useEffect, useRef } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
+import AISummaryCard from '../components/AISummaryCard';
+import { downloadScanPDF } from '../utils/generatePDF';
 
 /* TDD engine - mirrors backend tddDetector.js exactly */
 const TEST_KW = [/\btest\b/i,/\bspec\b/i,/\btdd\b/i,/\bfailing test\b/i,/\badd test/i,/\bwrite test/i,/\bunit test\b/i,/\bintegration test\b/i];
@@ -86,7 +88,6 @@ function qualityRatingColour(rating) {
   return { excellent: C.green, good: '#4ade80', moderate: C.amber, 'needs-improvement': '#ef4444' }[rating] || C.muted;
 }
 
-/* Week 6 - severity badge colour for dependency vulnerabilities */
 function sevColour(sev) {
   if (!sev) return C.faint;
   const s = sev.toLowerCase();
@@ -97,7 +98,6 @@ function sevColour(sev) {
   return C.faint;
 }
 
-/* Week 7 - severity badge colour for security findings */
 function secSevColour(sev) {
   if (!sev) return C.faint;
   const s = sev.toLowerCase();
@@ -114,6 +114,29 @@ function smellFnName(detail) {
   const m = detail.match(/^"?([^"]+)"?\s+is\s/);
   return m ? m[1] : detail.slice(0, 40);
 }
+
+/* Clean up function name - replace anonymous/numeric names with descriptive fallback */
+function cleanFnName(name, file) {
+  if (!name) return 'unknown function';
+  // If name is just a number or "(anonymous)" or similar
+  if (/^\d+$/.test(String(name).trim())) {
+    // Try to derive from file name
+    if (file) {
+      const base = file.split('/').pop().replace(/\.(ts|js|tsx|jsx)$/, '');
+      return `function in ${base}`;
+    }
+    return 'anonymous function';
+  }
+  if (String(name).trim() === '(anonymous)' || String(name).trim() === 'anonymous') {
+    if (file) {
+      const base = file.split('/').pop().replace(/\.(ts|js|tsx|jsx)$/, '');
+      return `anonymous in ${base}`;
+    }
+    return 'anonymous function';
+  }
+  return String(name).trim();
+}
+
 export default function ScanResult() {
   const navigate = useNavigate();
   const { scanId } = useParams();
@@ -132,10 +155,21 @@ export default function ScanResult() {
   const [diagScore,   setDiagScore]   = useState(null);
   const [diagStepTxt, setDiagStepTxt] = useState('');
   const [expanded,    setExpanded]    = useState(null);
-  /* Week 6 - dep filter */
   const [depFilter,   setDepFilter]   = useState('all');
-  /* Week 7 - security filter */
   const [secFilter,   setSecFilter]   = useState('all');
+  const [pdfLoading,  setPdfLoading]  = useState(false);
+
+  // AST Coverage - show more state
+  const [astTestedShowAll,   setAstTestedShowAll]   = useState(false);
+  const [astUntestedShowAll, setAstUntestedShowAll] = useState(false);
+  const AST_INITIAL_SHOW = 5;
+
+  // Code Quality sub-tab and show more
+  const [cqSubTab, setCqSubTab] = useState('complex');
+  const [cqComplexShowAll, setCqComplexShowAll] = useState(false);
+  const [cqSmellsShowAll,  setCqSmellsShowAll]  = useState(false);
+  const [cqDupsShowAll,    setCqDupsShowAll]    = useState(false);
+  const CQ_INITIAL_SHOW = 5;
 
   const pollRef   = useRef(null);
   const stepTimer = useRef(null);
@@ -147,12 +181,9 @@ export default function ScanResult() {
   const tddAnalysis  = scanData?.tddAnalysis  ?? null;
   const astCoverage  = scanData?.astCoverage  ?? null;
   const codeQuality  = scanData?.codeQuality  ?? null;
-
-  /* Week 6 - dependency audit */
   const depAudit     = scanData?.dependencyAudit ?? null;
-
-  /* Week 7 - security scan */
   const secScan      = scanData?.securityScan ?? null;
+  const aiSummary    = scanData?.aiSummary ?? null;
 
   const tddFinding   = tddAnalysis  ?? scanData?.findings?.find(f => f.category === 'tdd')       ?? null;
   const unitFinding  = astCoverage  ?? scanData?.findings?.find(f => f.category === 'unit_test') ?? null;
@@ -175,7 +206,7 @@ export default function ScanResult() {
   const srcFiles     = unitFinding?.sourceFileCount   ?? unitFinding?.sourceFilesAnalysed ?? null;
   const testFiles    = unitFinding?.testFileCount     ?? unitFinding?.testFilesAnalysed   ?? null;
 
-  /* Week 6 - dep derived */
+  /* Dep derived */
   const depVulns         = depAudit?.vulnerabilities ?? [];
   const depFiltered      = depFilter === 'all' ? depVulns : depVulns.filter(v => v.severity?.toLowerCase() === depFilter);
   const depSummary       = depAudit ? {
@@ -185,7 +216,7 @@ export default function ScanResult() {
     low:      depVulns.filter(v => v.severity?.toLowerCase() === 'low').length,
   } : null;
 
-  /* Week 7 - security derived */
+  /* Security derived */
   const secFindings      = secScan?.findings ?? [];
   const secFiltered      = secFilter === 'all' ? secFindings : secFindings.filter(f => f.severity?.toLowerCase() === secFilter);
   const secSummary       = secScan ? {
@@ -264,6 +295,20 @@ export default function ScanResult() {
     setDiagRunning(false); setDiagDone(true);
   }
 
+  /* PDF download handler */
+  async function handleDownloadPDF() {
+    if (pdfLoading || !scanData) return;
+    setPdfLoading(true);
+    try {
+      await downloadScanPDF(scanData, repoName, scanUrl);
+    } catch (err) {
+      console.error('[PDF] generation failed:', err);
+      alert('PDF generation failed. Please try again.');
+    } finally {
+      setPdfLoading(false);
+    }
+  }
+
   /* TDD encouragement message */
   const tddMsg = (() => {
     const r = displayRatio, code = displayCodeCount, pairs = displayTddCount;
@@ -283,6 +328,16 @@ export default function ScanResult() {
     return { color: C.purple, bg: 'rgba(129,140,248,.08)', border: 'rgba(129,140,248,.2)', title: 'Low function coverage detected', text: `${cov}% of functions in ${repoName} are referenced in test files. Pick the first untested function, write one test for it, commit it. Repeat.` };
   })();
 
+  /* AI summary badge for sidebar */
+  const aiSummaryBadge = (() => {
+    if (!aiSummary || aiSummary.error) return { label: 'AI', color: C.muted };
+    const h = (aiSummary.overallHealth || '').toLowerCase();
+    if (h.includes('critical')) return { label: 'CRIT', color: '#ef4444' };
+    if (h.includes('high'))     return { label: 'HIGH', color: C.amber };
+    if (h.includes('medium'))   return { label: 'MED',  color: C.purple };
+    return { label: 'OK', color: C.green };
+  })();
+
   const NAV = [
     { id:'overview',     label:'Overview',      icon:'<>' },
     { id:'tdd',          label:'TDD Detection', icon:'TDD', badge: tddBadge, badgeColor: tddColor },
@@ -290,8 +345,11 @@ export default function ScanResult() {
     { id:'quality',      label:'Code Quality',  icon:'CQ',  badge: codeQuality ? codeQuality.overallRating?.toUpperCase().replace('-',' ') : 'OFF', badgeColor: codeQuality ? qualityRatingColour(codeQuality.overallRating) : C.faint },
     { id:'deps',         label:'Dependencies',  icon:'PKG', badge: depAudit ? (depSummary.critical > 0 ? 'CRIT' : depSummary.high > 0 ? 'HIGH' : depSummary.medium > 0 ? 'WARN' : 'PASS') : 'OFF', badgeColor: depAudit ? (depSummary.critical > 0 ? '#ef4444' : depSummary.high > 0 ? C.amber : depSummary.medium > 0 ? C.purple : C.green) : C.faint },
     { id:'security',     label:'Security',      icon:'SEC', badge: secScan ? (secSummary.critical > 0 ? 'CRIT' : secSummary.high > 0 ? 'HIGH' : secSummary.medium > 0 ? 'WARN' : 'PASS') : 'OFF', badgeColor: secScan ? (secSummary.critical > 0 ? '#ef4444' : secSummary.high > 0 ? C.amber : secSummary.medium > 0 ? C.purple : C.green) : C.faint },
+    { id:'ai-summary',   label:'AI Summary',    icon:'AI',  badge: aiSummaryBadge.label, badgeColor: aiSummaryBadge.color },
+    { id:'download',     label:'Download Report', icon:'DL', badge: 'PDF', badgeColor: C.purple },
     { id:'diagnostics',  label:'Diagnostics',   icon:'DX',  badge: diagDone ? `${diagScore?.passed}/${diagScore?.total}` : null, badgeColor: diagDone && diagScore?.passed === diagScore?.total ? C.green : C.amber },
   ];
+
   return (
     <div style={{ minHeight:'100vh', background:'#06060e', color:'#f0f0ff', fontFamily:"'Space Grotesk',sans-serif", position:'relative', overflow:'hidden' }}>
 
@@ -391,15 +449,6 @@ export default function ScanResult() {
                   </button>
                 );
               })}
-              <div style={{ height:1, background:'rgba(255,255,255,.06)', margin:'16px 8px' }}/>
-              <div style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:9, color:C.faint, textTransform:'uppercase', letterSpacing:'.12em', marginBottom:6, padding:'0 8px' }}>Coming soon</div>
-              {[['AI Summary','Coming Soon']].map(([label, wk]) => (
-                <div key={label} style={{ display:'flex', alignItems:'center', gap:10, padding:'8px 12px', borderRadius:10, opacity:0.4, marginBottom:2 }}>
-                  <span style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:10, color:C.muted, flexShrink:0, minWidth:28 }}>AI</span>
-                  <span style={{ fontSize:12, color:C.muted, flex:1 }}>{label}</span>
-                  <span style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:9, color:C.faint }}>{wk}</span>
-                </div>
-              ))}
             </nav>
 
             <div style={{ padding:16, borderTop:'1px solid rgba(255,255,255,.07)' }}>
@@ -409,7 +458,8 @@ export default function ScanResult() {
 
           {/* Main content */}
           <main style={{ flex:1, minWidth:0, padding:'32px 28px', overflowY:'auto' }}>
-            {/* OVERVIEW TAB */}
+
+            {/* OVERVIEW TAB - AISummaryCard removed from here (moved to AI Summary tab only) */}
             {activeTab === 'overview' && (
               <div style={{ animation:'slideUp .4s cubic-bezier(.22,1,.36,1)' }}>
                 <div style={{ marginBottom:28 }}>
@@ -417,6 +467,7 @@ export default function ScanResult() {
                   <h1 style={{ fontSize:26, fontWeight:800, color:'#f0f0ff', letterSpacing:'-.04em', marginBottom:6 }}>{repoName}</h1>
                   <p style={{ fontSize:14, color:C.muted }}>{totalCommits} commits analysed across {totalFiles.toLocaleString()} files.</p>
                 </div>
+
                 <div style={{ display:'grid', gridTemplateColumns:'repeat(4,1fr)', gap:12, marginBottom:24 }} className="rs-chips">
                   {[
                     { v:filesC.toLocaleString(), l:'Files scanned',    c:C.cyan,   icon:'FILES' },
@@ -470,9 +521,10 @@ export default function ScanResult() {
                     </div>
                     {untestedFns.length > 0 && (
                       <div style={{ display:'flex', flexWrap:'wrap', gap:4, marginBottom:10 }}>
-                        {untestedFns.slice(0,4).map(fn => (
-                          <span key={fn} style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:10, padding:'2px 7px', borderRadius:5, background:'rgba(239,68,68,.1)', color:'#fca5a5', border:'1px solid rgba(239,68,68,.2)' }}>{fn}</span>
-                        ))}
+                        {untestedFns.slice(0,4).map((fn, idx) => {
+                          const name = typeof fn === 'string' ? fn : fn?.name || fn;
+                          return <span key={idx} style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:10, padding:'2px 7px', borderRadius:5, background:'rgba(239,68,68,.1)', color:'#fca5a5', border:'1px solid rgba(239,68,68,.2)' }}>{name}</span>;
+                        })}
                         {untestedFns.length > 4 && <span style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:10, padding:'2px 7px', borderRadius:5, background:'rgba(255,255,255,.06)', color:C.muted }}>+{untestedFns.length-4} more</span>}
                       </div>
                     )}
@@ -504,7 +556,7 @@ export default function ScanResult() {
                   </div>
                 )}
 
-                {/* Dependency Audit overview card - Week 6 */}
+                {/* Dependency Audit overview card */}
                 {depAudit && (
                   <div style={{ ...glass(depSummary.critical > 0 ? '#ef4444' : depSummary.high > 0 ? C.amber : C.green), padding:22, marginBottom:14, cursor:'pointer', transition:'all .25s' }} onClick={() => setActiveTab('deps')}
                     onMouseEnter={e=>{e.currentTarget.style.transform='translateY(-2px)';}} onMouseLeave={e=>{e.currentTarget.style.transform='none';}}>
@@ -528,7 +580,7 @@ export default function ScanResult() {
                   </div>
                 )}
 
-                {/* Security Scan overview card - Week 7 */}
+                {/* Security Scan overview card */}
                 {secScan && (
                   <div style={{ ...glass(secSummary.critical > 0 ? '#ef4444' : secSummary.high > 0 ? C.amber : C.pink), padding:22, marginBottom:14, cursor:'pointer', transition:'all .25s' }} onClick={() => setActiveTab('security')}
                     onMouseEnter={e=>{e.currentTarget.style.transform='translateY(-2px)';}} onMouseLeave={e=>{e.currentTarget.style.transform='none';}}>
@@ -551,22 +603,9 @@ export default function ScanResult() {
                     <div style={{ fontSize:11, color:C.pink, marginTop:10 }}>View full scan -&gt;</div>
                   </div>
                 )}
-
-                {/* Upcoming checks */}
-                <div style={{ ...glass(), padding:20 }}>
-                  <div style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:9, color:C.faint, textTransform:'uppercase', letterSpacing:'.12em', marginBottom:14 }}>Upcoming checks</div>
-                  <div style={{ display:'grid', gridTemplateColumns:'repeat(1,1fr)', gap:10 }}>
-                    {[{ n:'AI Summary', d:'Gemini-generated prose recommendations', c:C.cyan, w:'Coming Soon' }].map(item => (
-                      <div key={item.n} style={{ background:'rgba(255,255,255,.025)', border:`1px solid ${item.c}18`, borderRadius:12, padding:'14px 14px', opacity:0.7 }}>
-                        <div style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:9, color:item.c, marginBottom:6, textTransform:'uppercase', letterSpacing:'.1em' }}>{item.w}</div>
-                        <div style={{ fontSize:12, fontWeight:600, color:'#f0f0ff', marginBottom:4 }}>{item.n}</div>
-                        <div style={{ fontSize:11, color:C.faint, lineHeight:1.55 }}>{item.d}</div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
               </div>
             )}
+
             {/* TDD TAB */}
             {activeTab === 'tdd' && (
               <div style={{ animation:'slideUp .4s cubic-bezier(.22,1,.36,1)' }}>
@@ -613,7 +652,7 @@ export default function ScanResult() {
                 </div>
                 {structSignal && (
                   <div style={{ ...glass(structSignal.hasTestDirectory?C.green:C.faint), padding:'18px 22px', marginBottom:16 }}>
-                    <div style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:9, color:structSignal.hasTestDirectory?C.green:C.faint, textTransform:'uppercase', letterSpacing:'.12em', marginBottom:10 }}>Directory structure signal (professor suggestion)</div>
+                    <div style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:9, color:structSignal.hasTestDirectory?C.green:C.faint, textTransform:'uppercase', letterSpacing:'.12em', marginBottom:10 }}>Directory structure signal</div>
                     <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr 1fr', gap:10 }}>
                       {[
                         { v:structSignal.hasTestDirectory?'YES':'NO', l:'Test directory found', c:structSignal.hasTestDirectory?C.green:'#ef4444' },
@@ -644,202 +683,337 @@ export default function ScanResult() {
                     GitHub returns commits newest-first, so RepoScope reverses the array to put the oldest commit first. For each implementation commit, it looks at the 5 commits that came immediately before it. If any contain testing keywords, the pair is recorded as a confirmed TDD cycle.
                   </p>
                   <p style={{ fontSize:13, color:'#c8d0f0', lineHeight:1.82 }}>
-                    Per professor feedback, the repository directory structure is also checked. The presence of <code style={{ background:'rgba(56,189,248,.1)', color:'#38bdf8', padding:'1px 6px', borderRadius:4, fontSize:12, fontFamily:"'IBM Plex Mono',monospace" }}>tests/</code>, <code style={{ background:'rgba(56,189,248,.1)', color:'#38bdf8', padding:'1px 6px', borderRadius:4, fontSize:12, fontFamily:"'IBM Plex Mono',monospace" }}>__tests__/</code>, or files matching <code style={{ background:'rgba(56,189,248,.1)', color:'#38bdf8', padding:'1px 6px', borderRadius:4, fontSize:12, fontFamily:"'IBM Plex Mono',monospace" }}>*.test.js</code> acts as a structural TDD signal.
+                    The repository directory structure is also checked. The presence of <code style={{ background:'rgba(56,189,248,.1)', color:'#38bdf8', padding:'1px 6px', borderRadius:4, fontSize:12, fontFamily:"'IBM Plex Mono',monospace" }}>tests/</code>, <code style={{ background:'rgba(56,189,248,.1)', color:'#38bdf8', padding:'1px 6px', borderRadius:4, fontSize:12, fontFamily:"'IBM Plex Mono',monospace" }}>__tests__/</code>, or files matching <code style={{ background:'rgba(56,189,248,.1)', color:'#38bdf8', padding:'1px 6px', borderRadius:4, fontSize:12, fontFamily:"'IBM Plex Mono',monospace" }}>*.test.js</code> acts as a structural TDD signal.
                   </p>
                 </div>
               </div>
             )}
 
-            {/* AST TAB */}
+            {/* AST COVERAGE TAB - Improved layout with rows/columns and Show More */}
             {activeTab === 'ast' && (
               <div style={{ animation:'slideUp .4s cubic-bezier(.22,1,.36,1)' }}>
                 <div style={{ marginBottom:24 }}>
-                  <div style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:10, color:'#38bdf8', textTransform:'uppercase', letterSpacing:'.16em', marginBottom:8 }}>AST Coverage</div>
-                  <h1 style={{ fontSize:26, fontWeight:800, color:'#f0f0ff', letterSpacing:'-.04em', marginBottom:6 }}>Function Coverage Analysis</h1>
-                  <p style={{ fontSize:14, color:C.muted }}>Source files in <strong style={{ color:'#f0f0ff' }}>{repoName}</strong> parsed with @babel/parser. Every function name extracted and cross-referenced against test files.</p>
+                  <div style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:10, color:C.cyan, textTransform:'uppercase', letterSpacing:'.16em', marginBottom:8 }}>AST Coverage</div>
+                  <h1 style={{ fontSize:26, fontWeight:800, color:'#f0f0ff', letterSpacing:'-.04em', marginBottom:6 }}>Function-Level Test Coverage</h1>
+                  <p style={{ fontSize:14, color:C.muted }}>Static analysis of <strong style={{ color:'#f0f0ff' }}>{repoName}</strong> to identify which functions have test coverage.</p>
                 </div>
                 {unitFinding ? (
                   <>
-                    <div style={{ ...glass('#38bdf8'), padding:28, marginBottom:16, position:'relative', overflow:'hidden' }}>
-                      <div style={{ position:'absolute', top:0, left:0, right:0, height:3, background:'linear-gradient(90deg,#38bdf8,transparent)' }}/>
-                      <div style={{ display:'flex', alignItems:'flex-start', justifyContent:'space-between', marginBottom:22, flexWrap:'wrap', gap:12 }}>
+                    {/* Summary header */}
+                    <div style={{ ...glass(C.cyan), padding:28, marginBottom:16, position:'relative', overflow:'hidden' }}>
+                      <div style={{ position:'absolute', top:0, left:0, right:0, height:3, background:`linear-gradient(90deg,${C.cyan},transparent)` }}/>
+                      <div style={{ display:'flex', alignItems:'flex-start', justifyContent:'space-between', marginBottom:20, flexWrap:'wrap', gap:12 }}>
                         <div>
-                          <div style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:9, color:'#38bdf8', textTransform:'uppercase', letterSpacing:'.12em', marginBottom:6 }}>{unitFinding.framework || unitFinding.language || 'Language analysis'}</div>
-                          <div style={{ fontSize:36, fontWeight:800, fontFamily:"'IBM Plex Mono',monospace", color:'#38bdf8', lineHeight:1, marginBottom:4 }}>{astCovPct!=null?`${astCovPct}%`:'N/A'}</div>
-                          <div style={{ fontSize:14, color:'#f0f0ff' }}>Function coverage for {repoName}</div>
+                          <div style={{ fontSize:48, fontWeight:800, fontFamily:"'IBM Plex Mono',monospace", color:C.cyan, lineHeight:1, marginBottom:6 }}>{astCovPct != null ? `${astCovPct}%` : 'N/A'}</div>
+                          <div style={{ fontSize:16, color:'#f0f0ff', fontWeight:600 }}>Function Coverage</div>
+                          <div style={{ fontSize:13, color:C.muted, marginTop:4 }}>{testedFns.length} tested, {untestedFns.length} untested</div>
                         </div>
-                        <span style={{ padding:'8px 18px', borderRadius:99, fontSize:12, fontWeight:700, fontFamily:"'IBM Plex Mono',monospace", background:'rgba(56,189,248,.15)', color:'#38bdf8', border:'1px solid rgba(56,189,248,.3)' }}>{astCovPct >= 70 ? 'PASS' : astCovPct >= 40 ? 'WARN' : 'INFO'}</span>
+                        <span style={{ padding:'8px 20px', borderRadius:99, fontSize:13, fontWeight:700, fontFamily:"'IBM Plex Mono',monospace", background:`${astCovPct >= 70 ? C.green : astCovPct >= 40 ? C.amber : C.purple}1f`, color:astCovPct >= 70 ? C.green : astCovPct >= 40 ? C.amber : C.purple, border:`1px solid ${astCovPct >= 70 ? C.green : astCovPct >= 40 ? C.amber : C.purple}44` }}>
+                          {astCovPct >= 70 ? 'GOOD' : astCovPct >= 40 ? 'PARTIAL' : 'LOW'}
+                        </span>
                       </div>
-                      <p style={{ fontSize:14, color:'#ccd8ff', lineHeight:1.8, marginBottom:astCovPct!=null?18:0 }}>{unitFinding.message || unitFinding.fallbackMessage}</p>
-                      {astCovPct!=null && (
-                        <div>
-                          <div style={{ display:'flex', justifyContent:'space-between', fontSize:12, color:C.muted, marginBottom:7 }}>
-                            <span>Functions referenced in test files</span>
-                            <span style={{ color:'#38bdf8', fontWeight:700 }}>{astCovPct}%</span>
-                          </div>
-                          <div style={{ height:7, background:'rgba(255,255,255,.06)', borderRadius:99, overflow:'hidden' }}>
-                            <div style={{ height:'100%', borderRadius:99, background:'linear-gradient(90deg,#38bdf8,#818cf8)', width:`${astCovPct}%`, transition:'width 1.6s cubic-bezier(.22,1,.36,1)' }}/>
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                    {(srcFiles!=null||testFiles!=null) && (
-                      <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:12, marginBottom:16 }}>
+                      <div style={{ display:'grid', gridTemplateColumns:'repeat(4,1fr)', gap:10 }}>
                         {[
-                          { v:srcFiles??'N/A', l:'Source files analysed', tip:'Files containing function definitions that were parsed', c:C.cyan },
-                          { v:testFiles??'N/A', l:'Test files analysed', tip:'Files searched for function name references', c:C.green },
-                        ].map(s => (
-                          <div key={s.l} style={{ ...glass(), padding:'16px 18px', textAlign:'center' }}>
-                            <div style={{ fontSize:28, fontWeight:800, fontFamily:"'IBM Plex Mono',monospace", color:s.c, marginBottom:4 }}>{s.v}</div>
-                            <div style={{ fontSize:10, color:'#aaaac8', textTransform:'uppercase', letterSpacing:'.08em', marginBottom:4 }}>{s.l}</div>
-                            <div style={{ fontSize:11, color:'#c8d0f0' }}>{s.tip}</div>
+                          { l:'Source Files',    v:srcFiles ?? 'N/A',    c:C.cyan   },
+                          { l:'Test Files',      v:testFiles ?? 'N/A',   c:C.green  },
+                          { l:'Tested Fns',      v:testedFns.length,     c:C.green  },
+                          { l:'Untested Fns',    v:untestedFns.length,   c:'#ef4444' },
+                        ].map(b => (
+                          <div key={b.l} style={{ background:`${b.c}10`, border:`1px solid ${b.c}25`, borderRadius:12, padding:'14px', textAlign:'center' }}>
+                            <div style={{ fontSize:28, fontWeight:800, fontFamily:"'IBM Plex Mono',monospace", color:b.c, marginBottom:4 }}>{b.v}</div>
+                            <div style={{ fontSize:10, color:'#aaaac8', textTransform:'uppercase', letterSpacing:'.07em' }}>{b.l}</div>
                           </div>
                         ))}
                       </div>
-                    )}
-                    {untestedFns.length > 0 && (
-                      <div style={{ ...glass('#ef4444'), padding:'20px 22px', marginBottom:12 }}>
-                        <div style={{ display:'flex', alignItems:'center', gap:8, marginBottom:10 }}>
-                          <div style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:9, color:'#ef4444', textTransform:'uppercase', letterSpacing:'.12em' }}>Untested functions ({untestedFns.length})</div>
+                    </div>
+
+                    {/* Two column layout: Tested | Untested */}
+                    <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:16, marginBottom:16 }} className="rs-two-col">
+
+                      {/* TESTED FUNCTIONS */}
+                      <div style={{ ...glass(C.green), padding:'20px 22px' }}>
+                        <div style={{ display:'flex', alignItems:'center', justifyContent:'space-between', marginBottom:14 }}>
+                          <div style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:9, color:C.green, textTransform:'uppercase', letterSpacing:'.12em' }}>
+                            Tested Functions ({testedFns.length})
+                          </div>
+                          <span style={{ fontSize:10, color:C.green, background:'rgba(34,197,94,.1)', border:'1px solid rgba(34,197,94,.2)', padding:'2px 8px', borderRadius:99, fontFamily:"'IBM Plex Mono',monospace" }}>COVERED</span>
                         </div>
-                        <div style={{ display:'flex', flexWrap:'wrap', gap:6 }}>
-                          {untestedFns.map(fn => (
-                            <span key={fn} style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:11, padding:'4px 10px', borderRadius:7, background:'rgba(239,68,68,.12)', color:'#fca5a5', border:'1px solid rgba(239,68,68,.25)' }}>{fn}</span>
-                          ))}
-                        </div>
+                        {testedFns.length > 0 ? (
+                          <>
+                            <div style={{ display:'flex', flexDirection:'column', gap:5 }}>
+                              {(astTestedShowAll ? testedFns : testedFns.slice(0, AST_INITIAL_SHOW)).map((fn, i) => {
+                                const name = typeof fn === 'string' ? fn : fn?.name || fn;
+                                const file = typeof fn === 'object' ? fn?.file : null;
+                                return (
+                                  <div key={i} style={{ display:'flex', alignItems:'center', gap:8, background:'rgba(34,197,94,.05)', border:'1px solid rgba(34,197,94,.12)', borderRadius:8, padding:'8px 10px' }}>
+                                    <span style={{ color:C.green, fontSize:11, flexShrink:0 }}>&#10003;</span>
+                                    <div style={{ flex:1, minWidth:0 }}>
+                                      <div style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:12, fontWeight:600, color:'#f0f0ff', overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}>{name}()</div>
+                                      {file && <div style={{ fontSize:10, color:C.faint, overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap', marginTop:1 }}>{file}</div>}
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                            {testedFns.length > AST_INITIAL_SHOW && (
+                              <button onClick={() => setAstTestedShowAll(p => !p)}
+                                style={{ marginTop:10, width:'100%', background:'rgba(34,197,94,.08)', border:'1px solid rgba(34,197,94,.2)', color:C.green, borderRadius:8, padding:'8px 0', fontSize:12, fontWeight:600, cursor:'pointer', fontFamily:"'IBM Plex Mono',monospace", transition:'all .2s' }}
+                                onMouseEnter={e => e.currentTarget.style.background='rgba(34,197,94,.14)'}
+                                onMouseLeave={e => e.currentTarget.style.background='rgba(34,197,94,.08)'}>
+                                {astTestedShowAll ? 'Show Less' : `View All ${testedFns.length} tested functions`}
+                              </button>
+                            )}
+                          </>
+                        ) : (
+                          <div style={{ fontSize:13, color:C.faint, textAlign:'center', padding:'20px 0' }}>No tested functions detected</div>
+                        )}
                       </div>
-                    )}
-                    {testedFns.length > 0 && (
-                      <div style={{ ...glass('#22c55e'), padding:'20px 22px', marginBottom:12 }}>
-                        <div style={{ display:'flex', alignItems:'center', gap:8, marginBottom:10 }}>
-                          <div style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:9, color:'#22c55e', textTransform:'uppercase', letterSpacing:'.12em' }}>Tested functions ({testedFns.length})</div>
+
+                      {/* UNTESTED FUNCTIONS */}
+                      <div style={{ ...glass('#ef4444'), padding:'20px 22px' }}>
+                        <div style={{ display:'flex', alignItems:'center', justifyContent:'space-between', marginBottom:14 }}>
+                          <div style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:9, color:'#ef4444', textTransform:'uppercase', letterSpacing:'.12em' }}>
+                            Untested Functions ({untestedFns.length})
+                          </div>
+                          <span style={{ fontSize:10, color:'#ef4444', background:'rgba(239,68,68,.1)', border:'1px solid rgba(239,68,68,.2)', padding:'2px 8px', borderRadius:99, fontFamily:"'IBM Plex Mono',monospace" }}>MISSING</span>
                         </div>
-                        <div style={{ display:'flex', flexWrap:'wrap', gap:6 }}>
-                          {testedFns.map(fn => (
-                            <span key={fn} style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:11, padding:'4px 10px', borderRadius:7, background:'rgba(34,197,94,.1)', color:'#86efac', border:'1px solid rgba(34,197,94,.22)' }}>{fn}</span>
-                          ))}
-                        </div>
+                        {untestedFns.length > 0 ? (
+                          <>
+                            <div style={{ display:'flex', flexDirection:'column', gap:5 }}>
+                              {(astUntestedShowAll ? untestedFns : untestedFns.slice(0, AST_INITIAL_SHOW)).map((fn, i) => {
+                                const name = typeof fn === 'string' ? fn : fn?.name || fn;
+                                const file = typeof fn === 'object' ? fn?.file : null;
+                                return (
+                                  <div key={i} style={{ display:'flex', alignItems:'center', gap:8, background:'rgba(239,68,68,.05)', border:'1px solid rgba(239,68,68,.12)', borderRadius:8, padding:'8px 10px' }}>
+                                    <span style={{ color:'#ef4444', fontSize:11, flexShrink:0 }}>&#10007;</span>
+                                    <div style={{ flex:1, minWidth:0 }}>
+                                      <div style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:12, fontWeight:600, color:'#fca5a5', overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}>{name}()</div>
+                                      {file && <div style={{ fontSize:10, color:C.faint, overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap', marginTop:1 }}>{file}</div>}
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                            {untestedFns.length > AST_INITIAL_SHOW && (
+                              <button onClick={() => setAstUntestedShowAll(p => !p)}
+                                style={{ marginTop:10, width:'100%', background:'rgba(239,68,68,.08)', border:'1px solid rgba(239,68,68,.2)', color:'#ef4444', borderRadius:8, padding:'8px 0', fontSize:12, fontWeight:600, cursor:'pointer', fontFamily:"'IBM Plex Mono',monospace", transition:'all .2s' }}
+                                onMouseEnter={e => e.currentTarget.style.background='rgba(239,68,68,.14)'}
+                                onMouseLeave={e => e.currentTarget.style.background='rgba(239,68,68,.08)'}>
+                                {astUntestedShowAll ? 'Show Less' : `View All ${untestedFns.length} untested functions`}
+                              </button>
+                            )}
+                          </>
+                        ) : (
+                          <div style={{ fontSize:13, color:C.green, textAlign:'center', padding:'20px 0' }}>All functions are covered!</div>
+                        )}
                       </div>
-                    )}
+                    </div>
+
                     {astMsg && (
                       <div style={{ background:astMsg.bg, border:`1px solid ${astMsg.border}`, borderRadius:16, padding:'18px 22px', marginBottom:16 }}>
                         <div style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:9, color:astMsg.color, textTransform:'uppercase', letterSpacing:'.12em', marginBottom:6 }}>{astMsg.title}</div>
                         <p style={{ fontSize:13, color:'#f0f0ff', lineHeight:1.85 }}>{astMsg.text}</p>
                       </div>
                     )}
+
+                    <div style={{ ...glass(), padding:'20px 24px' }}>
+                      <div style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:9, color:C.faint, textTransform:'uppercase', letterSpacing:'.12em', marginBottom:12 }}>How AST coverage is measured</div>
+                      <p style={{ fontSize:13, color:'#c8d0f0', lineHeight:1.82, marginBottom:10 }}>
+                        RepoScope uses Babel to parse every JavaScript and TypeScript source file into an Abstract Syntax Tree. It extracts every exported function declaration and identifies functions referenced in test files using the same AST walk.
+                      </p>
+                      <p style={{ fontSize:13, color:'#c8d0f0', lineHeight:1.82 }}>
+                        A function is marked as "tested" if its name appears in any test file - in a describe block, as an import, or as a direct call. This is a name-based heuristic, not Istanbul-style code coverage.
+                      </p>
+                    </div>
                   </>
                 ) : (
                   <div style={{ ...glass(), padding:40, textAlign:'center' }}>
                     <div style={{ fontSize:40, marginBottom:16 }}>[ ]</div>
-                    <div style={{ fontSize:16, color:'#f0f0ff', marginBottom:8 }}>No AST data available</div>
-                    <div style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:12, color:C.faint }}>Run: cd backend and npm install @babel/parser</div>
+                    <div style={{ fontSize:16, color:'#f0f0ff', marginBottom:8 }}>AST coverage data not available</div>
+                    <div style={{ fontSize:13, color:C.muted, lineHeight:1.7 }}>No JavaScript or TypeScript source files were found in the analysed directories, or AST parsing was not requested for this scan.</div>
                   </div>
                 )}
               </div>
             )}
-            {/* CODE QUALITY TAB - Week 5 */}
+
+            {/* CODE QUALITY TAB - Improved with sub-tabs, row-col layout, fixed anonymous fn names */}
             {activeTab === 'quality' && (
               <div style={{ animation:'slideUp .4s cubic-bezier(.22,1,.36,1)' }}>
                 <div style={{ marginBottom:24 }}>
-                  <div style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:10, color:C.purple, textTransform:'uppercase', letterSpacing:'.16em', marginBottom:8 }}>Code Quality</div>
-                  <h1 style={{ fontSize:26, fontWeight:800, color:'#f0f0ff', letterSpacing:'-.04em', marginBottom:6 }}>Cyclomatic Complexity</h1>
-                  <p style={{ fontSize:14, color:C.muted }}>Functions in <strong style={{ color:'#f0f0ff' }}>{repoName}</strong> analysed for branching complexity. Higher scores mean harder to test and maintain.</p>
+                  <div style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:10, color:C.amber, textTransform:'uppercase', letterSpacing:'.16em', marginBottom:8 }}>Code Quality</div>
+                  <h1 style={{ fontSize:26, fontWeight:800, color:'#f0f0ff', letterSpacing:'-.04em', marginBottom:6 }}>Cyclomatic Complexity Analysis</h1>
+                  <p style={{ fontSize:14, color:C.muted }}>Static analysis of <strong style={{ color:'#f0f0ff' }}>{repoName}</strong> for complexity, smells, and duplication.</p>
                 </div>
                 {codeQuality ? (
                   <>
+                    {/* Summary card */}
                     <div style={{ ...glass(qualityRatingColour(codeQuality.overallRating)), padding:28, marginBottom:16, position:'relative', overflow:'hidden' }}>
                       <div style={{ position:'absolute', top:0, left:0, right:0, height:3, background:`linear-gradient(90deg,${qualityRatingColour(codeQuality.overallRating)},transparent)` }}/>
                       <div style={{ display:'flex', alignItems:'flex-start', justifyContent:'space-between', marginBottom:20, flexWrap:'wrap', gap:12 }}>
                         <div>
                           <div style={{ fontSize:48, fontWeight:800, fontFamily:"'IBM Plex Mono',monospace", color:qualityRatingColour(codeQuality.overallRating), lineHeight:1, marginBottom:6 }}>{codeQuality.avgComplexity}</div>
-                          <div style={{ fontSize:16, color:'#f0f0ff', fontWeight:600 }}>Average cyclomatic complexity</div>
-                          <div style={{ fontSize:13, color:C.muted, marginTop:4 }}>{codeQuality.filesAnalysed} files - {codeQuality.totalFunctions} functions analysed</div>
+                          <div style={{ fontSize:16, color:'#f0f0ff', fontWeight:600 }}>Average Complexity</div>
+                          <div style={{ fontSize:13, color:C.muted, marginTop:4 }}>{codeQuality.filesAnalysed} files analysed, {codeQuality.totalFunctions} functions</div>
                         </div>
                         <span style={{ padding:'8px 20px', borderRadius:99, fontSize:13, fontWeight:700, fontFamily:"'IBM Plex Mono',monospace", background:`${qualityRatingColour(codeQuality.overallRating)}1f`, color:qualityRatingColour(codeQuality.overallRating), border:`1px solid ${qualityRatingColour(codeQuality.overallRating)}44` }}>
-                          {codeQuality.overallRating?.toUpperCase().replace('-',' ')}
+                          {codeQuality.overallRating?.toUpperCase().replace('-', ' ') || 'N/A'}
                         </span>
                       </div>
                       <div style={{ display:'grid', gridTemplateColumns:'repeat(3,1fr)', gap:10 }}>
                         {[
-                          { l:'Simple (1-5)',    v:codeQuality.simple,   c:C.green,   tip:'Easy to read, easy to test' },
-                          { l:'Moderate (6-10)', v:codeQuality.moderate, c:C.amber,   tip:'Consider splitting into smaller functions' },
-                          { l:'Complex (11+)',   v:codeQuality.complex,  c:'#ef4444', tip:'High refactor priority' },
-                        ].map(b=>(
+                          { l:'Simple (1-5)', v:codeQuality.simple, c:C.green, tip:'Well-structured, easy to test' },
+                          { l:'Moderate (6-10)', v:codeQuality.moderate, c:C.amber, tip:'Consider splitting these functions' },
+                          { l:'Complex (11+)', v:codeQuality.complex, c:'#ef4444', tip:'Should be refactored' },
+                        ].map(b => (
                           <div key={b.l} style={{ background:`${b.c}10`, border:`1px solid ${b.c}25`, borderRadius:12, padding:'14px', textAlign:'center' }}>
                             <div style={{ fontSize:28, fontWeight:800, fontFamily:"'IBM Plex Mono',monospace", color:b.c, marginBottom:4 }}>{b.v}</div>
                             <div style={{ fontSize:10, color:'#aaaac8', textTransform:'uppercase', letterSpacing:'.07em', marginBottom:3 }}>{b.l}</div>
-                            <div style={{ fontSize:11, color:C.faint }}>{b.tip}</div>
+                            <div style={{ fontSize:10, color:C.faint, lineHeight:1.4 }}>{b.tip}</div>
                           </div>
                         ))}
                       </div>
                     </div>
-                    {/* Worst offenders - uses codeQuality.complexFunctions (correct field) */}
-                    {codeQuality.complexFunctions?.length > 0 && (
-                      <div style={{ ...glass('#ef4444'), padding:'20px 22px', marginBottom:16 }}>
-                        <div style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:9, color:'#ef4444', textTransform:'uppercase', letterSpacing:'.12em', marginBottom:14 }}>
-                          Most complex functions - top {Math.min(codeQuality.complexFunctions.length, 20)} worst offenders
-                        </div>
-                        <div style={{ display:'flex', flexDirection:'column', gap:8 }}>
-                          {codeQuality.complexFunctions.map((fn, i) => (
-                            <div key={i} style={{ display:'flex', alignItems:'center', gap:12, background:'rgba(255,255,255,.03)', borderRadius:10, padding:'10px 14px', border:'1px solid rgba(255,255,255,.06)' }}>
-                              <div style={{ width:36, height:36, borderRadius:8, background:`${complexityColour(fn.complexity)}18`, border:`1px solid ${complexityColour(fn.complexity)}30`, display:'flex', alignItems:'center', justifyContent:'center', flexShrink:0 }}>
-                                <span style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:13, fontWeight:700, color:complexityColour(fn.complexity) }}>{fn.complexity}</span>
-                              </div>
-                              <div style={{ flex:1, minWidth:0 }}>
-                                <div style={{ fontSize:13, fontWeight:600, color:'#f0f0ff', fontFamily:"'IBM Plex Mono',monospace", marginBottom:2 }}>{fn.name}()</div>
-                                <div style={{ fontSize:11, color:C.faint, overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}>{fn.file}</div>
-                              </div>
-                              <span style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:10, padding:'3px 9px', borderRadius:99, background:`${complexityColour(fn.complexity)}18`, color:complexityColour(fn.complexity), border:`1px solid ${complexityColour(fn.complexity)}30`, flexShrink:0 }}>{complexityLabel(fn.complexity)}</span>
+
+                    {/* Sub-tab navigation */}
+                    <div style={{ display:'flex', gap:6, marginBottom:16, flexWrap:'wrap' }}>
+                      {[
+                        { id:'complex', label:`Most Complex Functions`, color:'#ef4444', count:(codeQuality.complexFunctions||[]).length },
+                        { id:'smells',  label:`Code Smells`,            color:C.amber,  count:(codeQuality.smells||[]).length },
+                        { id:'dups',    label:`Duplicate Blocks`,       color:C.purple, count:(codeQuality.duplicateBlocks||[]).length },
+                      ].map(t => (
+                        <button key={t.id} onClick={() => { setCqSubTab(t.id); setCqComplexShowAll(false); setCqSmellsShowAll(false); setCqDupsShowAll(false); }}
+                          style={{ display:'flex', alignItems:'center', gap:6, fontFamily:"'IBM Plex Mono',monospace", fontSize:11, padding:'7px 16px', borderRadius:99, border:`1px solid ${cqSubTab===t.id ? t.color : 'rgba(255,255,255,.12)'}`, background:cqSubTab===t.id ? `${t.color}18` : 'transparent', color:cqSubTab===t.id ? t.color : C.muted, cursor:'pointer', transition:'all .2s' }}>
+                          {t.label}
+                          <span style={{ background:cqSubTab===t.id?`${t.color}30`:'rgba(255,255,255,.08)', color:cqSubTab===t.id?t.color:C.faint, padding:'1px 6px', borderRadius:99, fontSize:9 }}>{t.count}</span>
+                        </button>
+                      ))}
+                    </div>
+
+                    {/* Sub-tab: Most Complex Functions */}
+                    {cqSubTab === 'complex' && (
+                      <>
+                        {codeQuality.complexFunctions?.length > 0 ? (
+                          <div style={{ ...glass('#ef4444'), padding:'20px 22px', marginBottom:16 }}>
+                            <div style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:9, color:'#ef4444', textTransform:'uppercase', letterSpacing:'.12em', marginBottom:14 }}>
+                              Most Complex Functions - Top {Math.min(codeQuality.complexFunctions.length, 20)} Worst Offenders
                             </div>
-                          ))}
-                        </div>
-                      </div>
+                            {/* Row-column grid layout */}
+                            <div style={{ display:'grid', gridTemplateColumns:'repeat(2,1fr)', gap:10 }} className="rs-cq-grid">
+                              {(cqComplexShowAll ? codeQuality.complexFunctions : codeQuality.complexFunctions.slice(0, CQ_INITIAL_SHOW * 2)).map((fn, i) => {
+                                const fnName = cleanFnName(fn.name, fn.file);
+                                const col = complexityColour(fn.complexity);
+                                return (
+                                  <div key={i} style={{ display:'flex', alignItems:'center', gap:10, background:'rgba(255,255,255,.03)', borderRadius:10, padding:'10px 14px', border:'1px solid rgba(255,255,255,.06)' }}>
+                                    <div style={{ width:36, height:36, borderRadius:8, background:`${col}18`, border:`1px solid ${col}30`, display:'flex', alignItems:'center', justifyContent:'center', flexShrink:0 }}>
+                                      <span style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:13, fontWeight:700, color:col }}>{fn.complexity}</span>
+                                    </div>
+                                    <div style={{ flex:1, minWidth:0 }}>
+                                      <div style={{ fontSize:13, fontWeight:600, color:'#f0f0ff', fontFamily:"'IBM Plex Mono',monospace", marginBottom:2, overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}>{fnName}()</div>
+                                      <div style={{ fontSize:11, color:C.faint, overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}>{fn.file}</div>
+                                    </div>
+                                    <span style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:10, padding:'3px 9px', borderRadius:99, background:`${col}18`, color:col, border:`1px solid ${col}30`, flexShrink:0 }}>{complexityLabel(fn.complexity)}</span>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                            {codeQuality.complexFunctions.length > CQ_INITIAL_SHOW * 2 && (
+                              <button onClick={() => setCqComplexShowAll(p => !p)}
+                                style={{ marginTop:12, width:'100%', background:'rgba(239,68,68,.08)', border:'1px solid rgba(239,68,68,.2)', color:'#ef4444', borderRadius:8, padding:'9px 0', fontSize:12, fontWeight:600, cursor:'pointer', fontFamily:"'IBM Plex Mono',monospace", transition:'all .2s' }}
+                                onMouseEnter={e => e.currentTarget.style.background='rgba(239,68,68,.14)'}
+                                onMouseLeave={e => e.currentTarget.style.background='rgba(239,68,68,.08)'}>
+                                {cqComplexShowAll ? 'Show Less' : `Show More (${codeQuality.complexFunctions.length - CQ_INITIAL_SHOW * 2} more)`}
+                              </button>
+                            )}
+                          </div>
+                        ) : (
+                          <div style={{ ...glass(), padding:32, textAlign:'center', marginBottom:16 }}>
+                            <div style={{ fontSize:14, color:C.muted }}>No complex functions detected. All functions have cyclomatic complexity of 10 or below.</div>
+                          </div>
+                        )}
+                      </>
                     )}
 
-                    {/* Code smells - fixed: uses smell.detail not smell.function */}
-                    {codeQuality.smells?.length > 0 && (
-                      <div style={{ ...glass(C.amber), padding:'20px 22px', marginBottom:16 }}>
-                        <div style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:9, color:C.amber, textTransform:'uppercase', letterSpacing:'.12em', marginBottom:14 }}>
-                          Code smells ({codeQuality.smells.length})
-                        </div>
-                        <div style={{ display:'flex', flexDirection:'column', gap:6 }}>
-                          {codeQuality.smells.map((smell, i) => (
-                            <div key={i} style={{ background:'rgba(255,255,255,.03)', borderRadius:10, padding:'10px 14px', border:'1px solid rgba(255,255,255,.06)' }}>
-                              <div style={{ display:'flex', alignItems:'center', gap:10, flexWrap:'wrap' }}>
-                                <span style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:10, padding:'2px 8px', borderRadius:99, background:`${C.amber}18`, color:C.amber, border:`1px solid ${C.amber}30`, flexShrink:0 }}>{smell.type}</span>
-                                <span style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:12, color:'#f0f0ff', fontWeight:600 }}>{smellFnName(smell.detail)}</span>
-                              </div>
-                              {smell.file && <div style={{ fontSize:11, color:C.faint, marginTop:4, overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}>{smell.file}</div>}
-                              {smell.detail && <div style={{ fontSize:11, color:C.muted, marginTop:3 }}>{smell.detail}</div>}
+                    {/* Sub-tab: Code Smells */}
+                    {cqSubTab === 'smells' && (
+                      <>
+                        {codeQuality.smells?.length > 0 ? (
+                          <div style={{ ...glass(C.amber), padding:'20px 22px', marginBottom:16 }}>
+                            <div style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:9, color:C.amber, textTransform:'uppercase', letterSpacing:'.12em', marginBottom:14 }}>
+                              Code Smells ({codeQuality.smells.length})
                             </div>
-                          ))}
-                        </div>
-                      </div>
+                            {/* Row-column layout: 2 per row */}
+                            <div style={{ display:'grid', gridTemplateColumns:'repeat(2,1fr)', gap:8 }} className="rs-cq-grid">
+                              {(cqSmellsShowAll ? codeQuality.smells : codeQuality.smells.slice(0, CQ_INITIAL_SHOW * 2)).map((smell, i) => {
+                                const fnName = smellFnName(smell.detail);
+                                return (
+                                  <div key={i} style={{ background:'rgba(255,255,255,.03)', borderRadius:10, padding:'10px 14px', border:'1px solid rgba(255,255,255,.06)' }}>
+                                    <div style={{ display:'flex', alignItems:'center', gap:10, flexWrap:'wrap', marginBottom:4 }}>
+                                      <span style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:10, padding:'2px 8px', borderRadius:99, background:`${C.amber}18`, color:C.amber, border:`1px solid ${C.amber}30`, flexShrink:0 }}>{smell.type}</span>
+                                      <span style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:12, color:'#f0f0ff', fontWeight:600, overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}>{fnName || 'function'}</span>
+                                    </div>
+                                    {smell.file && <div style={{ fontSize:11, color:C.faint, overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}>{smell.file}</div>}
+                                    {smell.detail && <div style={{ fontSize:11, color:C.muted, marginTop:3, lineHeight:1.5 }}>{smell.detail}</div>}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                            {codeQuality.smells.length > CQ_INITIAL_SHOW * 2 && (
+                              <button onClick={() => setCqSmellsShowAll(p => !p)}
+                                style={{ marginTop:12, width:'100%', background:`${C.amber}0d`, border:`1px solid ${C.amber}30`, color:C.amber, borderRadius:8, padding:'9px 0', fontSize:12, fontWeight:600, cursor:'pointer', fontFamily:"'IBM Plex Mono',monospace", transition:'all .2s' }}
+                                onMouseEnter={e => e.currentTarget.style.background=`${C.amber}18`}
+                                onMouseLeave={e => e.currentTarget.style.background=`${C.amber}0d`}>
+                                {cqSmellsShowAll ? 'Show Less' : `Show More (${codeQuality.smells.length - CQ_INITIAL_SHOW * 2} more)`}
+                              </button>
+                            )}
+                          </div>
+                        ) : (
+                          <div style={{ ...glass(), padding:32, textAlign:'center', marginBottom:16 }}>
+                            <div style={{ fontSize:14, color:C.muted }}>No code smells detected.</div>
+                          </div>
+                        )}
+                      </>
                     )}
 
-                    {/* Duplicate blocks - fixed: uses dup.preview not dup.lines */}
-                    {codeQuality.duplicateBlocks?.length > 0 && (
-                      <div style={{ ...glass(C.purple), padding:'20px 22px', marginBottom:16 }}>
-                        <div style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:9, color:C.purple, textTransform:'uppercase', letterSpacing:'.12em', marginBottom:14 }}>
-                          Duplicate blocks ({codeQuality.duplicateBlocks.length})
-                        </div>
-                        <div style={{ display:'flex', flexDirection:'column', gap:8 }}>
-                          {codeQuality.duplicateBlocks.map((dup, i) => (
-                            <div key={i} style={{ background:'rgba(255,255,255,.03)', borderRadius:10, padding:'10px 14px', border:'1px solid rgba(255,255,255,.06)' }}>
-                              {dup.preview && (
-                                <pre style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:11, color:'#c4b5fd', margin:'0 0 8px', overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}>{dup.preview}</pre>
-                              )}
-                              <div style={{ display:'flex', flexWrap:'wrap', gap:4 }}>
-                                {(dup.files || []).map((f, j) => (
-                                  <span key={j} style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:10, padding:'2px 7px', borderRadius:5, background:'rgba(129,140,248,.1)', color:'#c4b5fd', border:'1px solid rgba(129,140,248,.2)' }}>{f}</span>
-                                ))}
-                              </div>
+                    {/* Sub-tab: Duplicate Blocks */}
+                    {cqSubTab === 'dups' && (
+                      <>
+                        {codeQuality.duplicateBlocks?.length > 0 ? (
+                          <div style={{ ...glass(C.purple), padding:'20px 22px', marginBottom:16 }}>
+                            <div style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:9, color:C.purple, textTransform:'uppercase', letterSpacing:'.12em', marginBottom:14 }}>
+                              Duplicate Blocks ({codeQuality.duplicateBlocks.length})
                             </div>
-                          ))}
-                        </div>
-                      </div>
+                            <div style={{ display:'flex', flexDirection:'column', gap:8 }}>
+                              {(cqDupsShowAll ? codeQuality.duplicateBlocks : codeQuality.duplicateBlocks.slice(0, CQ_INITIAL_SHOW)).map((dup, i) => (
+                                <div key={i} style={{ background:'rgba(255,255,255,.03)', borderRadius:10, padding:'10px 14px', border:'1px solid rgba(255,255,255,.06)' }}>
+                                  {dup.preview && (
+                                    <pre style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:11, color:'#c4b5fd', margin:'0 0 8px', overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}>{dup.preview}</pre>
+                                  )}
+                                  <div style={{ display:'flex', flexWrap:'wrap', gap:4 }}>
+                                    {(dup.files || []).map((f, j) => (
+                                      <span key={j} style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:10, padding:'2px 7px', borderRadius:5, background:'rgba(129,140,248,.1)', color:'#c4b5fd', border:'1px solid rgba(129,140,248,.2)' }}>{f}</span>
+                                    ))}
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                            {codeQuality.duplicateBlocks.length > CQ_INITIAL_SHOW && (
+                              <button onClick={() => setCqDupsShowAll(p => !p)}
+                                style={{ marginTop:12, width:'100%', background:'rgba(129,140,248,.08)', border:'1px solid rgba(129,140,248,.2)', color:C.purple, borderRadius:8, padding:'9px 0', fontSize:12, fontWeight:600, cursor:'pointer', fontFamily:"'IBM Plex Mono',monospace", transition:'all .2s' }}
+                                onMouseEnter={e => e.currentTarget.style.background='rgba(129,140,248,.14)'}
+                                onMouseLeave={e => e.currentTarget.style.background='rgba(129,140,248,.08)'}>
+                                {cqDupsShowAll ? 'Show Less' : `Show More (${codeQuality.duplicateBlocks.length - CQ_INITIAL_SHOW} more)`}
+                              </button>
+                            )}
+                          </div>
+                        ) : (
+                          <div style={{ ...glass(), padding:32, textAlign:'center', marginBottom:16 }}>
+                            <div style={{ fontSize:14, color:C.muted }}>No duplicate blocks detected.</div>
+                          </div>
+                        )}
+                      </>
                     )}
 
+                    {/* How complexity is measured */}
                     <div style={{ ...glass(), padding:'20px 24px' }}>
                       <div style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:9, color:C.faint, textTransform:'uppercase', letterSpacing:'.12em', marginBottom:14 }}>How cyclomatic complexity is measured</div>
                       <p style={{ fontSize:13, color:'#c8d0f0', lineHeight:1.82, marginBottom:12 }}>
@@ -859,7 +1033,8 @@ export default function ScanResult() {
                 )}
               </div>
             )}
-            {/* DEPENDENCIES TAB - Week 6 */}
+
+            {/* DEPENDENCIES TAB */}
             {activeTab === 'deps' && (
               <div style={{ animation:'slideUp .4s cubic-bezier(.22,1,.36,1)' }}>
                 <div style={{ marginBottom:24 }}>
@@ -869,7 +1044,6 @@ export default function ScanResult() {
                 </div>
                 {depAudit ? (
                   <>
-                    {/* Not applicable banner for non-JS repos */}
                     {depAudit.lockFileFound === false && (
                       <div style={{ background:'rgba(148,163,184,.08)', border:'1px solid rgba(148,163,184,.2)', borderRadius:14, padding:'16px 20px', marginBottom:16, display:'flex', alignItems:'flex-start', gap:12 }}>
                         <span style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:18, color:C.muted, flexShrink:0 }}>[~]</span>
@@ -879,7 +1053,6 @@ export default function ScanResult() {
                         </div>
                       </div>
                     )}
-                    {/* Summary card */}
                     <div style={{ ...glass(depSummary.critical > 0 ? '#ef4444' : depSummary.high > 0 ? C.amber : C.green), padding:28, marginBottom:16, position:'relative', overflow:'hidden' }}>
                       <div style={{ position:'absolute', top:0, left:0, right:0, height:3, background:`linear-gradient(90deg,${depSummary.critical > 0 ? '#ef4444' : C.amber},transparent)` }}/>
                       <div style={{ display:'flex', alignItems:'flex-start', justifyContent:'space-between', marginBottom:20, flexWrap:'wrap', gap:12 }}>
@@ -908,7 +1081,6 @@ export default function ScanResult() {
                       </div>
                     </div>
 
-                    {/* Filter bar */}
                     <div style={{ display:'flex', gap:8, marginBottom:16, flexWrap:'wrap' }}>
                       {['all','critical','high','medium','low'].map(f => (
                         <button key={f} onClick={() => setDepFilter(f)}
@@ -918,12 +1090,10 @@ export default function ScanResult() {
                       ))}
                     </div>
 
-                    {/* Vulnerability list */}
                     {depFiltered.length > 0 ? (
                       <div style={{ display:'flex', flexDirection:'column', gap:10, marginBottom:16 }} className="rs-dep-table">
                         {depFiltered.map((vuln, i) => (
                           <div key={i} style={{ ...glass(), padding:'18px 20px', borderLeft:`4px solid ${sevColour(vuln.severity)}` }}>
-                            {/* Header row */}
                             <div style={{ display:'flex', alignItems:'flex-start', justifyContent:'space-between', marginBottom:10, gap:12, flexWrap:'wrap' }}>
                               <div>
                                 <div style={{ display:'flex', alignItems:'center', gap:8, marginBottom:5, flexWrap:'wrap' }}>
@@ -941,14 +1111,13 @@ export default function ScanResult() {
                               </div>
                               <span style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:11, padding:'5px 12px', borderRadius:99, background:`${sevColour(vuln.severity)}20`, color:sevColour(vuln.severity), border:`1px solid ${sevColour(vuln.severity)}40`, flexShrink:0, fontWeight:700 }}>{(vuln.severity || 'UNKNOWN').toUpperCase()}</span>
                             </div>
-                            {/* What this vulnerability means and how to fix it */}
                             <div style={{ background:'rgba(255,255,255,.04)', borderRadius:8, padding:'10px 14px', border:'1px solid rgba(255,255,255,.07)' }}>
                               <div style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:9, color:sevColour(vuln.severity), textTransform:'uppercase', letterSpacing:'.1em', marginBottom:5 }}>What this means and how to fix it</div>
                               <p style={{ fontSize:12, color:'#d4d4f0', lineHeight:1.7, margin:'0 0 6px' }}>
                                 {vuln.description ||
                                   (vuln.severity === 'critical' || vuln.severity === 'high'
-                                    ? `${vuln.package} v${vuln.version} has a known security vulnerability (${vuln.id || 'see advisory'}). This version is directly exploitable and should be updated immediately. An attacker could use this flaw to compromise your application or its users.`
-                                    : `${vuln.package} v${vuln.version} contains a security weakness (${vuln.id || 'see advisory'}). While not immediately critical, leaving this unpatched increases your attack surface over time.`
+                                    ? `${vuln.package} v${vuln.version} has a known security vulnerability (${vuln.id || 'see advisory'}). This version is directly exploitable and should be updated immediately.`
+                                    : `${vuln.package} v${vuln.version} contains a security weakness (${vuln.id || 'see advisory'}). Leaving this unpatched increases your attack surface over time.`
                                   )
                                 }
                               </p>
@@ -970,7 +1139,6 @@ export default function ScanResult() {
                       </div>
                     )}
 
-                    {/* How it works */}
                     <div style={{ ...glass(), padding:'20px 24px' }}>
                       <div style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:9, color:C.faint, textTransform:'uppercase', letterSpacing:'.12em', marginBottom:12 }}>How dependency audit works</div>
                       <p style={{ fontSize:13, color:'#c8d0f0', lineHeight:1.82, marginBottom:12 }}>
@@ -985,12 +1153,13 @@ export default function ScanResult() {
                   <div style={{ ...glass(), padding:40, textAlign:'center' }}>
                     <div style={{ fontSize:40, marginBottom:16 }}>[ ]</div>
                     <div style={{ fontSize:16, color:'#f0f0ff', marginBottom:8 }}>Dependency audit not yet run</div>
-                    <div style={{ fontSize:13, color:C.muted, lineHeight:1.7, maxWidth:480, margin:'0 auto' }}>This check requires a <code style={{ fontFamily:"'IBM Plex Mono',monospace", background:'rgba(255,255,255,.08)', padding:'1px 6px', borderRadius:4, fontSize:12 }}>package-lock.json</code> or <code style={{ fontFamily:"'IBM Plex Mono',monospace", background:'rgba(255,255,255,.08)', padding:'1px 6px', borderRadius:4, fontSize:12 }}>yarn.lock</code> file in the repository. It only applies to Node.js projects. Java, Python, and other language projects are not scanned here.</div>
+                    <div style={{ fontSize:13, color:C.muted, lineHeight:1.7, maxWidth:480, margin:'0 auto' }}>This check requires a <code style={{ fontFamily:"'IBM Plex Mono',monospace", background:'rgba(255,255,255,.08)', padding:'1px 6px', borderRadius:4, fontSize:12 }}>package-lock.json</code> or <code style={{ fontFamily:"'IBM Plex Mono',monospace", background:'rgba(255,255,255,.08)', padding:'1px 6px', borderRadius:4, fontSize:12 }}>yarn.lock</code> file in the repository. It only applies to Node.js projects.</div>
                   </div>
                 )}
               </div>
             )}
-            {/* SECURITY TAB - Week 7 */}
+
+            {/* SECURITY TAB */}
             {activeTab === 'security' && (
               <div style={{ animation:'slideUp .4s cubic-bezier(.22,1,.36,1)' }}>
                 <div style={{ marginBottom:24 }}>
@@ -1000,13 +1169,12 @@ export default function ScanResult() {
                 </div>
                 {secScan ? (
                   <>
-                    {/* Severity legend - what each level means */}
                     <div style={{ display:'grid', gridTemplateColumns:'repeat(4,1fr)', gap:10, marginBottom:16 }}>
                       {[
                         { sev:'Critical', c:'#ef4444', icon:'[!]', what:'Hardcoded secret or credential', why:'If leaked, an attacker can immediately access your systems, cloud accounts, or databases. Must be removed and rotated now.' },
                         { sev:'High',     c:C.amber,   icon:'[H]', what:'Dangerous code pattern (eval, SQL injection, shell injection)', why:'Directly exploitable by an attacker to run arbitrary code, steal data, or take over the server. Fix before shipping.' },
                         { sev:'Medium',   c:C.purple,  icon:'[M]', what:'Insecure practice (XSS vector, weak crypto, CORS wildcard)', why:'Exploitable under certain conditions. An attacker needs extra steps but this is still a real vulnerability. Fix soon.' },
-                        { sev:'Low',      c:C.green,   icon:'[L]', what:'Minor security hygiene issue (debug logging, HTTP not HTTPS)', why:'Low direct risk but adds up over time and can aid an attacker during reconnaissance. Fix in your next cleanup sprint.' },
+                        { sev:'Low',      c:C.green,   icon:'[L]', what:'Minor security hygiene issue (debug logging, HTTP not HTTPS)', why:'Low direct risk but adds up over time. Fix in your next cleanup sprint.' },
                       ].map(b => (
                         <div key={b.sev} style={{ background:`${b.c}0d`, border:`1px solid ${b.c}30`, borderRadius:12, padding:'14px' }}>
                           <div style={{ display:'flex', alignItems:'center', gap:6, marginBottom:6 }}>
@@ -1019,7 +1187,6 @@ export default function ScanResult() {
                       ))}
                     </div>
 
-                    {/* Summary card */}
                     <div style={{ ...glass(secSummary.critical > 0 ? '#ef4444' : secSummary.high > 0 ? C.amber : C.pink), padding:28, marginBottom:16, position:'relative', overflow:'hidden' }}>
                       <div style={{ position:'absolute', top:0, left:0, right:0, height:3, background:`linear-gradient(90deg,${secSummary.critical > 0 ? '#ef4444' : C.pink},transparent)` }}/>
                       <div style={{ display:'flex', alignItems:'flex-start', justifyContent:'space-between', marginBottom:20, flexWrap:'wrap', gap:12 }}>
@@ -1054,7 +1221,6 @@ export default function ScanResult() {
                       </div>
                     </div>
 
-                    {/* Filter bar */}
                     <div style={{ display:'flex', gap:8, marginBottom:16, flexWrap:'wrap' }}>
                       {['all','critical','high','medium','low'].map(f => (
                         <button key={f} onClick={() => setSecFilter(f)}
@@ -1064,7 +1230,6 @@ export default function ScanResult() {
                       ))}
                     </div>
 
-                    {/* OWASP categories summary - computed from live deduplicated findings */}
                     {Object.entries(secFindings.reduce((acc, f) => { acc[f.category] = (acc[f.category] || 0) + 1; return acc; }, {})).length > 0 && (
                       <div style={{ ...glass(C.pink), padding:'16px 20px', marginBottom:16 }}>
                         <div style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:9, color:C.pink, textTransform:'uppercase', letterSpacing:'.12em', marginBottom:6 }}>Issues by OWASP category</div>
@@ -1080,35 +1245,28 @@ export default function ScanResult() {
                       </div>
                     )}
 
-                    {/* Findings list */}
                     {secFiltered.length > 0 ? (
                       <div style={{ display:'flex', flexDirection:'column', gap:12, marginBottom:16 }} className="rs-sec-table">
                         {secFiltered.map((finding, i) => (
                           <div key={i} style={{ ...glass(), padding:'18px 20px', borderLeft:`4px solid ${secSevColour(finding.severity)}` }}>
-                            {/* Header row */}
                             <div style={{ display:'flex', alignItems:'flex-start', justifyContent:'space-between', marginBottom:10, gap:12, flexWrap:'wrap' }}>
                               <div style={{ flex:1, minWidth:0 }}>
                                 <div style={{ display:'flex', alignItems:'center', gap:8, marginBottom:6, flexWrap:'wrap' }}>
                                   <span style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:13, fontWeight:700, color:'#f0f0ff' }}>{finding.label}</span>
                                   <span style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:10, color:C.pink, background:'rgba(244,114,182,.1)', padding:'2px 8px', borderRadius:99, border:'1px solid rgba(244,114,182,.2)' }}>{finding.category}</span>
                                 </div>
-                                {/* File and line */}
                                 <div style={{ fontSize:11, color:C.faint, fontFamily:"'IBM Plex Mono',monospace", marginBottom:6 }}>
                                   <span style={{ color:C.muted }}>File: </span>{finding.file}{finding.line ? <span style={{ color:secSevColour(finding.severity) }}>:{finding.line}</span> : ''}
                                 </div>
                               </div>
                               <span style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:11, padding:'5px 12px', borderRadius:99, background:`${secSevColour(finding.severity)}20`, color:secSevColour(finding.severity), border:`1px solid ${secSevColour(finding.severity)}40`, flexShrink:0, fontWeight:700 }}>{(finding.severity || 'UNKNOWN').toUpperCase()}</span>
                             </div>
-
-                            {/* Code snippet - what was detected */}
                             {finding.snippet && (
                               <div style={{ marginBottom:10 }}>
                                 <div style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:9, color:C.faint, textTransform:'uppercase', letterSpacing:'.1em', marginBottom:4 }}>Detected on line {finding.line}</div>
                                 <pre style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:12, color:'#fbbf24', background:'rgba(0,0,0,.4)', borderRadius:8, padding:'10px 12px', margin:0, overflow:'auto', whiteSpace:'pre-wrap', wordBreak:'break-all', border:`1px solid ${secSevColour(finding.severity)}25` }}>{finding.snippet}</pre>
                               </div>
                             )}
-
-                            {/* What this means and how to fix it */}
                             <div style={{ background:'rgba(255,255,255,.04)', borderRadius:8, padding:'10px 14px', border:'1px solid rgba(255,255,255,.07)' }}>
                               <div style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:9, color:secSevColour(finding.severity), textTransform:'uppercase', letterSpacing:'.1em', marginBottom:5 }}>What this means and how to fix it</div>
                               <p style={{ fontSize:12, color:'#d4d4f0', lineHeight:1.7, margin:0 }}>{finding.detail}</p>
@@ -1124,14 +1282,13 @@ export default function ScanResult() {
                       </div>
                     )}
 
-                    {/* How it works */}
                     <div style={{ ...glass(), padding:'20px 24px' }}>
                       <div style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:9, color:C.faint, textTransform:'uppercase', letterSpacing:'.12em', marginBottom:12 }}>How the security scan works</div>
                       <p style={{ fontSize:13, color:'#c8d0f0', lineHeight:1.82, marginBottom:10 }}>
                         Each JavaScript and TypeScript source file (up to 60 per scan, skipping node_modules and minified files) is read line by line and checked against two pattern sets.
                       </p>
                       <p style={{ fontSize:13, color:'#c8d0f0', lineHeight:1.82, marginBottom:10 }}>
-                        <strong style={{ color:'#f0f0ff' }}>Secret detection (Critical):</strong> API keys, AWS credentials, private keys, JWT signing secrets, database connection strings, GitHub tokens, Stripe keys, and SendGrid keys. These are flagged as Critical because exposure immediately compromises your accounts.
+                        <strong style={{ color:'#f0f0ff' }}>Secret detection (Critical):</strong> API keys, AWS credentials, private keys, JWT signing secrets, database connection strings, GitHub tokens, Stripe keys, and SendGrid keys.
                       </p>
                       <p style={{ fontSize:13, color:'#c8d0f0', lineHeight:1.82 }}>
                         <strong style={{ color:'#f0f0ff' }}>OWASP Top 10 patterns (High/Medium/Low):</strong> eval() injection, string-interpolated SQL queries (SQL injection), innerHTML and dangerouslySetInnerHTML (XSS), shell command injection, path traversal, open redirects, MD5/SHA-1 weak hashing, wildcard CORS, insecure cookies, missing rate limiting on auth routes, prototype pollution, and debug logging of sensitive values.
@@ -1147,6 +1304,156 @@ export default function ScanResult() {
                 )}
               </div>
             )}
+
+            {/* AI SUMMARY TAB - AISummaryCard shown here only */}
+            {activeTab === 'ai-summary' && (
+              <div style={{ animation:'slideUp .4s cubic-bezier(.22,1,.36,1)' }}>
+                <div style={{ marginBottom:24 }}>
+                  <div style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:10, color:'#a78bfa', textTransform:'uppercase', letterSpacing:'.16em', marginBottom:8 }}>AI Analysis</div>
+                  <h1 style={{ fontSize:26, fontWeight:800, color:'#f0f0ff', letterSpacing:'-.04em', marginBottom:6 }}>AI-Powered Repository Analysis</h1>
+                  <p style={{ fontSize:14, color:C.muted }}>Groq AI analysed all findings from <strong style={{ color:'#f0f0ff' }}>{repoName}</strong> and produced this detailed engineering review.</p>
+                </div>
+                <AISummaryCard aiSummary={aiSummary} />
+                <div style={{ ...glass(), padding:'18px 22px', marginTop:8 }}>
+                  <div style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:9, color:C.faint, textTransform:'uppercase', letterSpacing:'.12em', marginBottom:10 }}>About the AI analysis</div>
+                  <p style={{ fontSize:13, color:'#c8d0f0', lineHeight:1.82, marginBottom:10 }}>
+                    The AI analysis is generated after all other checks complete. It receives the full structured output from TDD detection, AST coverage, cyclomatic complexity, dependency audit, and security scan - then uses Groq AI to write a detailed, section-by-section engineering review.
+                  </p>
+                  <p style={{ fontSize:13, color:'#c8d0f0', lineHeight:1.82 }}>
+                    Unlike pasting a repository into an AI chat, this analysis is based on exact automated data: real CVE IDs from OSV.dev, precise file paths and line numbers from the security scanner, and exact function names from the AST parser. The AI is interpreting structured evidence, not guessing from source code.
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {/* DOWNLOAD REPORT TAB */}
+            {activeTab === 'download' && (
+              <div style={{ animation:'slideUp .4s cubic-bezier(.22,1,.36,1)' }}>
+                <div style={{ marginBottom:28 }}>
+                  <div style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:10, color:C.purple, textTransform:'uppercase', letterSpacing:'.16em', marginBottom:8 }}>Download</div>
+                  <h1 style={{ fontSize:26, fontWeight:800, color:'#f0f0ff', letterSpacing:'-.04em', marginBottom:6 }}>Download Your Report</h1>
+                  <p style={{ fontSize:14, color:C.muted }}>Get a complete, professional PDF report of everything RepoScope found in <strong style={{ color:'#f0f0ff' }}>{repoName}</strong>.</p>
+                </div>
+
+                {/* Main download card */}
+                <div style={{ background:'linear-gradient(135deg,rgba(129,140,248,.1),rgba(244,114,182,.07))', border:'1px solid rgba(129,140,248,.3)', borderRadius:20, padding:32, marginBottom:20, position:'relative', overflow:'hidden' }}>
+                  <div style={{ position:'absolute', top:0, left:0, right:0, height:3, background:'linear-gradient(90deg,#818cf8,#f472b6,transparent)' }}/>
+
+                  <div style={{ display:'flex', alignItems:'flex-start', gap:20, marginBottom:28 }}>
+                    <div style={{ width:56, height:56, borderRadius:14, background:'linear-gradient(135deg,rgba(129,140,248,.25),rgba(244,114,182,.2))', border:'1px solid rgba(129,140,248,.4)', display:'flex', alignItems:'center', justifyContent:'center', flexShrink:0 }}>
+                      <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke={C.purple} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+                        <polyline points="14 2 14 8 20 8"/>
+                        <line x1="16" y1="13" x2="8" y2="13"/>
+                        <line x1="16" y1="17" x2="8" y2="17"/>
+                        <polyline points="10 9 9 9 8 9"/>
+                      </svg>
+                    </div>
+                    <div>
+                      <div style={{ fontSize:18, fontWeight:800, color:'#f0f0ff', marginBottom:4 }}>Full Analysis Report — PDF</div>
+                      <div style={{ fontSize:13, color:C.muted, lineHeight:1.7 }}>
+                        A professionally formatted, multi-page PDF containing every finding, number, and recommendation from this scan. Suitable for sharing with your team, supervisor, or for academic submission.
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* What's included */}
+                  <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:10, marginBottom:28 }}>
+                    {[
+                      { icon:'1', title:'Cover Page', desc:'Repo name, GitHub URL, scan date, detected languages and frameworks', col:C.cyan },
+                      { icon:'2', title:'TDD Detection', desc:`${(tddAnalysis?.tddRatio ?? displayRatio)}% TDD ratio, ${displayCodeCount} commits, ${displayTddCount} confirmed pairs, full commit history`, col:C.green },
+                      { icon:'3', title:'AST Coverage', desc:`${astCovPct != null ? astCovPct + '%' : 'N/A'} function coverage — all tested and untested function names`, col: C.amber },
+                      { icon:'4', title:'Code Quality', desc:`Avg complexity ${codeQuality?.avgComplexity ?? 'N/A'}, every complex function listed with file path and score`, col:C.pink },
+                      { icon:'5', title:'Dependency Audit', desc:`${depAudit ? (depAudit.totalVulnerabilities ?? depVulns.length) : 0} vulnerabilities — CVE IDs, affected versions, fix commands`, col:'#ef4444' },
+                      { icon:'6', title:'Security Scan', desc:`${secScan ? secFindings.length : 0} findings — file paths, line numbers, severity, remediation steps`, col: C.purple },
+                      { icon:'7', title:'AI Analysis', desc:'Full 6-section Groq AI report: overall health, code quality, dependencies, security, actions, positives', col:'#a78bfa' },
+                    ].map(item => (
+                      <div key={item.icon} style={{ display:'flex', alignItems:'flex-start', gap:12, background:'rgba(255,255,255,.04)', border:`1px solid ${item.col}22`, borderRadius:12, padding:'12px 14px' }}>
+                        <div style={{ width:22, height:22, borderRadius:6, background:`${item.col}20`, border:`1px solid ${item.col}40`, display:'flex', alignItems:'center', justifyContent:'center', fontFamily:"'IBM Plex Mono',monospace", fontSize:9, fontWeight:700, color:item.col, flexShrink:0 }}>
+                          {item.icon}
+                        </div>
+                        <div>
+                          <div style={{ fontSize:12, fontWeight:700, color:'#f0f0ff', marginBottom:3 }}>{item.title}</div>
+                          <div style={{ fontSize:11, color:C.muted, lineHeight:1.6 }}>{item.desc}</div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* Download button */}
+                  <button
+                    onClick={handleDownloadPDF}
+                    disabled={pdfLoading}
+                    style={{
+                      width:'100%',
+                      background: pdfLoading ? 'rgba(129,140,248,.2)' : 'linear-gradient(135deg,#818cf8,#f472b6)',
+                      color: '#fff',
+                      border:'none',
+                      borderRadius:14,
+                      padding:'16px 24px',
+                      fontWeight:800,
+                      fontSize:15,
+                      cursor: pdfLoading ? 'not-allowed' : 'pointer',
+                      fontFamily:"'Space Grotesk',sans-serif",
+                      display:'flex',
+                      alignItems:'center',
+                      justifyContent:'center',
+                      gap:10,
+                      transition:'all .25s',
+                      opacity: pdfLoading ? 0.75 : 1,
+                      boxShadow: pdfLoading ? 'none' : '0 8px 32px rgba(129,140,248,.35)',
+                    }}
+                    onMouseEnter={e => { if (!pdfLoading) { e.currentTarget.style.transform='translateY(-2px)'; e.currentTarget.style.boxShadow='0 12px 40px rgba(129,140,248,.5)'; }}}
+                    onMouseLeave={e => { e.currentTarget.style.transform='none'; e.currentTarget.style.boxShadow=pdfLoading?'none':'0 8px 32px rgba(129,140,248,.35)'; }}
+                  >
+                    {pdfLoading ? (
+                      <>
+                        <span style={{ width:16, height:16, border:'2px solid rgba(255,255,255,.3)', borderTopColor:'#fff', borderRadius:'50%', display:'inline-block', animation:'spin 0.8s linear infinite' }}/>
+                        Generating your PDF report...
+                      </>
+                    ) : (
+                      <>
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                          <polyline points="7 10 12 15 17 10"/>
+                          <line x1="12" y1="15" x2="12" y2="3"/>
+                        </svg>
+                        Download Full PDF Report
+                      </>
+                    )}
+                  </button>
+
+                  {!pdfLoading && (
+                    <div style={{ textAlign:'center', marginTop:12, fontSize:11, color:C.faint }}>
+                      File saves as: RepoScope_{repoName.replace(/\//g,'_')}_report.pdf
+                    </div>
+                  )}
+                </div>
+
+                {/* Scan summary snapshot */}
+                <div style={{ ...glass(), padding:'20px 24px' }}>
+                  <div style={{ fontFamily:"'IBM Plex Mono',monospace", fontSize:9, color:C.faint, textTransform:'uppercase', letterSpacing:'.12em', marginBottom:16 }}>Snapshot — what will be in your report</div>
+                  <div style={{ display:'grid', gridTemplateColumns:'repeat(4,1fr)', gap:10 }}>
+                    {[
+                      { l:'Files',       v: (scanData?.totalFiles ?? 0).toLocaleString(),   c:C.cyan   },
+                      { l:'Commits',     v: (scanData?.totalCommits ?? 0).toLocaleString(), c:C.purple },
+                      { l:'TDD Ratio',   v: `${displayRatio}%`,                             c:tddColor },
+                      { l:'AST Cover',   v: astCovPct != null ? `${astCovPct}%` : 'N/A',   c:C.amber  },
+                      { l:'Dep Vulns',   v: depAudit ? (depAudit.totalVulnerabilities ?? depVulns.length) : 0, c: depVulns.length > 0 ? '#ef4444' : C.green },
+                      { l:'Sec Findings',v: secScan ? secFindings.length : 0,               c: secFindings.length > 0 ? C.amber : C.green },
+                      { l:'CQ Rating',   v: codeQuality?.overallRating?.toUpperCase().replace('-',' ') ?? 'N/A', c: codeQuality ? qualityRatingColour(codeQuality.overallRating) : C.faint },
+                      { l:'AI Summary',  v: aiSummary && !aiSummary.error ? 'YES' : 'NO',   c: aiSummary && !aiSummary.error ? C.green : C.muted },
+                    ].map(s => (
+                      <div key={s.l} style={{ background:'rgba(255,255,255,.04)', border:`1px solid ${s.c}20`, borderRadius:10, padding:'12px 12px', textAlign:'center' }}>
+                        <div style={{ fontSize:18, fontWeight:800, fontFamily:"'IBM Plex Mono',monospace", color:s.c, marginBottom:4 }}>{s.v}</div>
+                        <div style={{ fontSize:9, color:C.faint, textTransform:'uppercase', letterSpacing:'.07em' }}>{s.l}</div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )}
+
             {/* DIAGNOSTICS TAB */}
             {activeTab === 'diagnostics' && (
               <div style={{ animation:'slideUp .4s cubic-bezier(.22,1,.36,1)' }}>
@@ -1262,7 +1569,8 @@ export default function ScanResult() {
         .rs-chips{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
         .rs-two-col{display:grid;grid-template-columns:1fr 1fr;gap:14px}
         .rs-dep-table,.rs-sec-table{display:flex;flex-direction:column;gap:10px}
-        @media(max-width:900px){.rs-chips{grid-template-columns:repeat(2,1fr)!important}.rs-two-col{grid-template-columns:1fr!important}}
+        .rs-cq-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}
+        @media(max-width:900px){.rs-chips{grid-template-columns:repeat(2,1fr)!important}.rs-two-col{grid-template-columns:1fr!important}.rs-cq-grid{grid-template-columns:1fr!important}}
         @media(max-width:600px){.rs-chips{grid-template-columns:1fr!important}}
       `}</style>
     </div>
