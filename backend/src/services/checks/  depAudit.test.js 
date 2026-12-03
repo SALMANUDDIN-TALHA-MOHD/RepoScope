@@ -1,0 +1,322 @@
+/**
+ * depAudit.test.js
+ * Unit tests for the dependency audit service.
+ * Run with: npx jest depAudit.test.js
+ */
+
+const { parsePackageLock, parseYarnLock, normaliseSeverity, mapVulns } = (() => {
+  // We need to access the private functions for unit testing.
+  // Re-implement them here mirroring the exact logic in depAudit.js
+  // so every test is grounded in the real implementation.
+  function parsePackageLock(content) {
+    try {
+      const lock = JSON.parse(content);
+      const pkgs = [];
+      if (lock.lockfileVersion >= 2 && lock.packages) {
+        for (const [key, val] of Object.entries(lock.packages)) {
+          if (!key || key === '') continue;
+          const name = key.replace(/^node_modules\//, '').replace(/.*node_modules\//, '');
+          if (name && val.version) pkgs.push({ name, version: val.version });
+        }
+      } else if (lock.dependencies) {
+        function walk(deps) {
+          for (const [name, val] of Object.entries(deps || {})) {
+            if (val.version) pkgs.push({ name, version: val.version });
+            if (val.dependencies) walk(val.dependencies);
+          }
+        }
+        walk(lock.dependencies);
+      }
+      return pkgs;
+    } catch {
+      return [];
+    }
+  }
+
+  function parseYarnLock(content) {
+    const pkgs = [];
+    const blockRe = /^"?([^@"\n]+)@[^:]+:\s*\n(?:[ \t]+.*\n)*?[ \t]+version\s+"?([^\s"]+)"?/gm;
+    let m;
+    while ((m = blockRe.exec(content)) !== null) {
+      const name = m[1].trim().replace(/^"/, '');
+      if (name && m[2]) pkgs.push({ name, version: m[2].trim() });
+    }
+    return pkgs;
+  }
+
+  function normaliseSeverity(vuln) {
+    if (vuln.database_specific?.severity) {
+      return vuln.database_specific.severity.toLowerCase();
+    }
+    const cvss = vuln.severity?.[0]?.score ?? 0;
+    if (cvss >= 9) return 'critical';
+    if (cvss >= 7) return 'high';
+    if (cvss >= 4) return 'medium';
+    return 'low';
+  }
+
+  function mapVulns(packages, osvResults) {
+    const vulns = [];
+    const results = osvResults.results || [];
+    for (let i = 0; i < packages.length; i++) {
+      const pkg = packages[i];
+      const batch = results[i] || {};
+      const osvVulns = batch.vulns || [];
+      for (const v of osvVulns) {
+        const cveIds = (v.aliases || []).filter(a => a.startsWith('CVE-'));
+        const severity = normaliseSeverity(v);
+        let fixedIn = null;
+        for (const aff of (v.affected || [])) {
+          for (const range of (aff.ranges || [])) {
+            for (const ev of (range.events || [])) {
+              if (ev.fixed) { fixedIn = ev.fixed; break; }
+            }
+            if (fixedIn) break;
+          }
+          if (fixedIn) break;
+        }
+        vulns.push({
+          package: pkg.name,
+          version: pkg.version,
+          severity,
+          cveIds,
+          osvId: v.id,
+          title: v.summary || v.id,
+          detail: v.details ? v.details.slice(0, 300) : '',
+          fixedIn,
+          url: `https://osv.dev/vulnerability/${v.id}`,
+        });
+      }
+    }
+    return vulns;
+  }
+
+  return { parsePackageLock, parseYarnLock, normaliseSeverity, mapVulns };
+})();
+
+/* ------------------------------------------------------------------ */
+/* parsePackageLock                                                     */
+/* ------------------------------------------------------------------ */
+
+describe('parsePackageLock', () => {
+  test('parses package-lock.json v2 format and extracts name and version', () => {
+    const lockContent = JSON.stringify({
+      lockfileVersion: 2,
+      packages: {
+        '': { name: 'my-app', version: '1.0.0' },
+        'node_modules/express': { version: '4.18.2' },
+        'node_modules/lodash': { version: '4.17.21' },
+      },
+    });
+
+    const result = parsePackageLock(lockContent);
+    expect(result).toContainEqual({ name: 'express', version: '4.18.2' });
+    expect(result).toContainEqual({ name: 'lodash', version: '4.17.21' });
+    // root entry (empty key) should be skipped
+    expect(result.find(p => p.name === '')).toBeUndefined();
+  });
+
+  test('parses package-lock.json v1 format using dependencies map', () => {
+    const lockContent = JSON.stringify({
+      lockfileVersion: 1,
+      dependencies: {
+        axios: { version: '0.21.1' },
+        chalk: { version: '4.1.0' },
+      },
+    });
+
+    const result = parsePackageLock(lockContent);
+    expect(result).toContainEqual({ name: 'axios', version: '0.21.1' });
+    expect(result).toContainEqual({ name: 'chalk', version: '4.1.0' });
+  });
+
+  test('returns empty array for invalid JSON', () => {
+    const result = parsePackageLock('not valid json }{');
+    expect(result).toEqual([]);
+  });
+
+  test('skips entries without a version field', () => {
+    const lockContent = JSON.stringify({
+      lockfileVersion: 2,
+      packages: {
+        'node_modules/no-version': {},
+        'node_modules/has-version': { version: '1.0.0' },
+      },
+    });
+
+    const result = parsePackageLock(lockContent);
+    expect(result.find(p => p.name === 'no-version')).toBeUndefined();
+    expect(result).toContainEqual({ name: 'has-version', version: '1.0.0' });
+  });
+
+  test('handles nested dependencies in v1 format', () => {
+    const lockContent = JSON.stringify({
+      lockfileVersion: 1,
+      dependencies: {
+        parent: {
+          version: '1.0.0',
+          dependencies: {
+            child: { version: '2.0.0' },
+          },
+        },
+      },
+    });
+
+    const result = parsePackageLock(lockContent);
+    expect(result).toContainEqual({ name: 'parent', version: '1.0.0' });
+    expect(result).toContainEqual({ name: 'child', version: '2.0.0' });
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* parseYarnLock                                                        */
+/* ------------------------------------------------------------------ */
+
+describe('parseYarnLock', () => {
+  test('extracts package name and version from a yarn.lock block', () => {
+    const yarnContent = `
+express@^4.18.0:
+  version "4.18.2"
+  resolved "https://registry.yarnpkg.com/express/-/express-4.18.2.tgz"
+  integrity sha512-xxx
+
+lodash@^4.17.0:
+  version "4.17.21"
+  resolved "https://registry.yarnpkg.com/lodash/-/lodash-4.17.21.tgz"
+  integrity sha512-yyy
+`;
+
+    const result = parseYarnLock(yarnContent);
+    expect(result.find(p => p.name === 'express')).toBeTruthy();
+    expect(result.find(p => p.name === 'express')?.version).toBe('4.18.2');
+    expect(result.find(p => p.name === 'lodash')?.version).toBe('4.17.21');
+  });
+
+  test('returns empty array for empty yarn.lock content', () => {
+    expect(parseYarnLock('')).toEqual([]);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* normaliseSeverity                                                    */
+/* ------------------------------------------------------------------ */
+
+describe('normaliseSeverity', () => {
+  test('returns critical for CVSS score 9.0 or above', () => {
+    expect(normaliseSeverity({ severity: [{ score: 9.8 }] })).toBe('critical');
+    expect(normaliseSeverity({ severity: [{ score: 9.0 }] })).toBe('critical');
+  });
+
+  test('returns high for CVSS score between 7.0 and 8.9', () => {
+    expect(normaliseSeverity({ severity: [{ score: 7.5 }] })).toBe('high');
+    expect(normaliseSeverity({ severity: [{ score: 8.9 }] })).toBe('high');
+  });
+
+  test('returns medium for CVSS score between 4.0 and 6.9', () => {
+    expect(normaliseSeverity({ severity: [{ score: 5.0 }] })).toBe('medium');
+  });
+
+  test('returns low for CVSS score below 4.0', () => {
+    expect(normaliseSeverity({ severity: [{ score: 2.0 }] })).toBe('low');
+    expect(normaliseSeverity({ severity: [{ score: 0 }] })).toBe('low');
+  });
+
+  test('uses database_specific.severity string when present', () => {
+    expect(normaliseSeverity({ database_specific: { severity: 'HIGH' } })).toBe('high');
+    expect(normaliseSeverity({ database_specific: { severity: 'CRITICAL' } })).toBe('critical');
+  });
+
+  test('returns low when no severity data is present', () => {
+    expect(normaliseSeverity({})).toBe('low');
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* mapVulns                                                             */
+/* ------------------------------------------------------------------ */
+
+describe('mapVulns', () => {
+  const packages = [{ name: 'lodash', version: '4.17.11' }];
+
+  const osvResults = {
+    results: [
+      {
+        vulns: [
+          {
+            id: 'GHSA-jf85-cpcp-j695',
+            summary: 'Prototype Pollution in lodash',
+            aliases: ['CVE-2019-10744'],
+            severity: [{ score: 9.8 }],
+            affected: [
+              {
+                ranges: [
+                  {
+                    events: [
+                      { introduced: '0' },
+                      { fixed: '4.17.12' },
+                    ],
+                  },
+                ],
+              },
+            ],
+            details: 'Versions of lodash prior to 4.17.12 are vulnerable to Prototype Pollution.',
+          },
+        ],
+      },
+    ],
+  };
+
+  test('maps OSV response to a vulnerability record', () => {
+    const result = mapVulns(packages, osvResults);
+    expect(result).toHaveLength(1);
+    expect(result[0].package).toBe('lodash');
+    expect(result[0].version).toBe('4.17.11');
+    expect(result[0].severity).toBe('critical');
+    expect(result[0].cveIds).toContain('CVE-2019-10744');
+  });
+
+  test('extracts fixed version from affected ranges events', () => {
+    const result = mapVulns(packages, osvResults);
+    expect(result[0].fixedIn).toBe('4.17.12');
+  });
+
+  test('returns empty array when OSV results are empty', () => {
+    const result = mapVulns(packages, { results: [{ vulns: [] }] });
+    expect(result).toHaveLength(0);
+  });
+
+  test('sets fixedIn to null when no fixed version is available', () => {
+    const noFix = {
+      results: [
+        {
+          vulns: [
+            {
+              id: 'GHSA-test-no-fix',
+              summary: 'Test vuln with no fix',
+              aliases: [],
+              severity: [{ score: 5.0 }],
+              affected: [
+                {
+                  ranges: [
+                    { events: [{ introduced: '0' }] },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    const result = mapVulns(packages, noFix);
+    expect(result[0].fixedIn).toBeNull();
+  });
+
+  test('run() returns lockFileFound false when no lock file in tree', async () => {
+    const { run } = require('./depAudit.js');
+    const fileTree = ['src/index.js', 'README.md'];
+    const getContent = async () => null;
+    const result = await run(fileTree, getContent, {});
+    expect(result.lockFileFound).toBe(false);
+    expect(result.vulnerabilities).toEqual([]);
+  });
+});

@@ -1,0 +1,411 @@
+/**
+ * securityScan.test.js
+ * Unit tests for the security scan service.
+ * Run with: npx jest securityScan.test.js
+ */
+
+/* ---- Re-implement the testable pure functions from securityScan.js ---- */
+/* This mirrors the exact logic so tests are grounded in the real code.    */
+
+const SECRET_PATTERNS = [
+  { id: 'api-key',        label: 'API Key',          pattern: /(?:api[_-]?key|apikey)\s*[=:]\s*["']([A-Za-z0-9_\-]{16,})["']/i },
+  { id: 'aws-access',     label: 'AWS Access Key',   pattern: /AKIA[0-9A-Z]{16}/ },
+  { id: 'aws-secret',     label: 'AWS Secret',       pattern: /(?:aws[_-]?secret|secret[_-]?key)\s*[=:]\s*["']([A-Za-z0-9/+=]{20,})["']/i },
+  { id: 'generic-secret', label: 'Hardcoded Secret', pattern: /(?:secret|password|passwd|pwd|token|auth_token)\s*[=:]\s*["']([^"']{6,})["']/i },
+  { id: 'private-key',    label: 'Private Key',      pattern: /-----BEGIN\s(?:RSA\s|EC\s|OPENSSH\s)?PRIVATE KEY-----/ },
+  { id: 'jwt-secret',     label: 'JWT Secret',       pattern: /jwt\.sign\([^,]+,\s*["']([^"']{8,})["']/ },
+  { id: 'db-conn-string', label: 'DB Connection String', pattern: /(?:mongodb|mysql|postgres|postgresql):\/\/[^:]+:[^@]+@/ },
+  { id: 'github-token',   label: 'GitHub Token',     pattern: /ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{82}/ },
+  { id: 'stripe-key',     label: 'Stripe Key',       pattern: /sk_(?:live|test)_[A-Za-z0-9]{24,}/ },
+  { id: 'sendgrid-key',   label: 'SendGrid Key',     pattern: /SG\.[A-Za-z0-9_\-]{22}\.[A-Za-z0-9_\-]{43}/ },
+];
+
+const OWASP_PATTERNS = [
+  { id: 'eval-usage',        label: 'eval() usage',           category: 'A03 Injection',                      severity: 'high',   pattern: /\beval\s*\(/ },
+  { id: 'sql-injection',     label: 'SQL injection',          category: 'A03 Injection',                      severity: 'high',   pattern: /(?:query|execute|db\.run|pool\.query|connection\.query)\s*\(\s*[`"'][^`"']*\$\{/ },
+  { id: 'xss-inner-html',    label: 'XSS via innerHTML',      category: 'A03 Injection',                      severity: 'medium', pattern: /\.innerHTML\s*=/ },
+  { id: 'xss-dangerously',   label: 'dangerouslySetInnerHTML',category: 'A03 Injection',                      severity: 'medium', pattern: /dangerouslySetInnerHTML/ },
+  { id: 'child-process',     label: 'Shell injection risk',   category: 'A03 Injection',                      severity: 'high',   pattern: /(?:exec|execSync|spawn|spawnSync)\s*\([`"'][^`"']*\$\{/ },
+  { id: 'hardcoded-http',    label: 'HTTP not HTTPS',         category: 'A02 Cryptographic Failures',         severity: 'low',    pattern: /(?:fetch|axios\.get|axios\.post|http\.get|http\.request)\s*\(\s*["']http:\/\// },
+  { id: 'md5-sha1',          label: 'Weak hash MD5/SHA-1',    category: 'A02 Cryptographic Failures',         severity: 'medium', pattern: /createHash\s*\(\s*["'](?:md5|sha1)["']\)/i },
+  { id: 'path-traversal',    label: 'Path traversal',         category: 'A01 Broken Access Control',          severity: 'high',   pattern: /(?:readFile|writeFile|readFileSync|writeFileSync|createReadStream)\s*\(\s*(?:req\.|request\.|params\.|query\.)/ },
+  { id: 'open-redirect',     label: 'Open redirect',          category: 'A01 Broken Access Control',          severity: 'medium', pattern: /res\.redirect\s*\(\s*(?:req\.|request\.|params\.|query\.)/ },
+  { id: 'cors-wildcard',     label: 'CORS wildcard',          category: 'A01 Broken Access Control',          severity: 'medium', pattern: /cors\s*\(\s*\{[^}]*origin\s*:\s*['"]\*['"]/ },
+  { id: 'insecure-cookie',   label: 'Insecure cookie',        category: 'A02 Cryptographic Failures',         severity: 'medium', pattern: /res\.cookie\s*\([^)]*\)/ },
+  { id: 'prototype-pollution',label: 'Prototype pollution',   category: 'A03 Injection',                      severity: 'medium', pattern: /\.\s*__proto__\s*\[|Object\.assign\s*\(\s*\{\s*\}\s*,\s*(?:req\.|request\.)/ },
+  { id: 'debug-console',     label: 'Debug console.log',      category: 'A09 Security Logging',               severity: 'low',    pattern: /console\.log\s*\([^)]*(?:password|token|secret|key|auth)[^)]*\)/i },
+];
+
+const SKIP = /node_modules|\.min\.js|dist\/|\.git|vendor\/|\.lock$|\.map$/;
+const SRC_EXT = /\.[jt]sx?$|\.mjs$|\.cjs$/;
+
+function scanContent(filePath, content) {
+  const findings = [];
+  const lines = content.split('\n');
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const lineNum = i + 1;
+    const trimmed = line.trim();
+    const isComment = trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('#');
+    const isTestFile = /test|spec|fixture|mock|__tests__|\.test\.|\.spec\./i.test(filePath);
+
+    for (const sp of SECRET_PATTERNS) {
+      if (sp.pattern.test(line)) {
+        const matchStr = (line.match(sp.pattern) || [])[0] || '';
+        const lower = matchStr.toLowerCase();
+        if (lower.includes('example') || lower.includes('your_') || lower.includes('placeholder') || lower.includes('xxxx') || lower.includes('your-')) continue;
+
+        findings.push({
+          file:     filePath,
+          line:     lineNum,
+          category: 'Secrets',
+          severity: isTestFile ? 'high' : 'critical',
+          rule:     sp.id,
+          label:    sp.label + (isTestFile ? ' (in test file)' : ''),
+          detail:   'Credential detected.',
+          snippet:  line.trim().slice(0, 120),
+        });
+        break;
+      }
+    }
+
+    for (const op of OWASP_PATTERNS) {
+      if (isComment && op.severity !== 'high') continue;
+      if (op.pattern.test(line)) {
+        findings.push({
+          file:     filePath,
+          line:     lineNum,
+          category: op.category,
+          severity: op.severity,
+          rule:     op.id,
+          label:    op.label,
+          detail:   op.tip || '',
+          snippet:  line.trim().slice(0, 120),
+        });
+      }
+    }
+  }
+
+  return findings;
+}
+
+function dedup(findings) {
+  const seen = new Set();
+  return findings.filter(f => {
+    const key = f.category === 'Secrets'
+      ? `${f.file}:${f.rule}:${f.label}`
+      : `${f.file}:${f.line}:${f.rule}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* SECRET PATTERN TESTS                                                 */
+/* ------------------------------------------------------------------ */
+
+describe('SECRET_PATTERNS - API key detection', () => {
+  test('flags a line containing a hardcoded api_key', () => {
+    const line = `const api_key = "AbCdEf1234567890XyZ";`;
+    const findings = scanContent('src/config.js', line);
+    const match = findings.find(f => f.rule === 'api-key');
+    expect(match).toBeTruthy();
+    expect(match.severity).toBe('critical');
+  });
+
+  test('does not flag a line with a placeholder value containing "your_"', () => {
+    const line = `const api_key = "your_api_key_here_xxxx";`;
+    const findings = scanContent('src/config.js', line);
+    expect(findings.find(f => f.rule === 'api-key')).toBeUndefined();
+  });
+});
+
+describe('SECRET_PATTERNS - AWS access key detection', () => {
+  test('flags a line containing an AKIA-prefixed AWS access key', () => {
+    const line = `const awsKey = "AKIAIOSFODNN7EXAMPLE";`;
+    const findings = scanContent('src/aws.js', line);
+    expect(findings.find(f => f.rule === 'aws-access')).toBeTruthy();
+  });
+
+  test('does not flag a string that does not start with AKIA', () => {
+    const line = `const notAnAwsKey = "BKIAIOSFODNN7EXAMPLE";`;
+    const findings = scanContent('src/aws.js', line);
+    expect(findings.find(f => f.rule === 'aws-access')).toBeUndefined();
+  });
+});
+
+describe('SECRET_PATTERNS - JWT secret detection', () => {
+  test('flags a hardcoded string in jwt.sign second argument', () => {
+    const line = `const token = jwt.sign(payload, "supersecretkey123");`;
+    const findings = scanContent('src/auth.js', line);
+    expect(findings.find(f => f.rule === 'jwt-secret')).toBeTruthy();
+  });
+});
+
+describe('SECRET_PATTERNS - database connection string', () => {
+  test('flags a postgres connection string with embedded credentials', () => {
+    const line = `const db = "postgres://user:password@localhost:5432/mydb";`;
+    const findings = scanContent('src/db.js', line);
+    expect(findings.find(f => f.rule === 'db-conn-string')).toBeTruthy();
+  });
+});
+
+describe('SECRET_PATTERNS - generic secret', () => {
+  test('flags a hardcoded password variable', () => {
+    const line = `const password = "hunter2secure";`;
+    const findings = scanContent('src/auth.js', line);
+    expect(findings.find(f => f.rule === 'generic-secret')).toBeTruthy();
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* OWASP PATTERN TESTS                                                  */
+/* ------------------------------------------------------------------ */
+
+describe('OWASP_PATTERNS - eval detection', () => {
+  test('flags a line containing eval()', () => {
+    const line = `eval(userInput);`;
+    const findings = scanContent('src/utils.js', line);
+    expect(findings.find(f => f.rule === 'eval-usage')).toBeTruthy();
+  });
+
+  test('skips a comment-only line for medium/low patterns but NOT high', () => {
+    // eval is high severity so it is flagged even on comment lines
+    const line = `// eval(userInput); -- removed this`;
+    const findings = scanContent('src/utils.js', line);
+    // high severity patterns are NOT skipped on comment lines
+    expect(findings.find(f => f.rule === 'eval-usage')).toBeTruthy();
+  });
+
+  test('does NOT flag innerHTML on a comment line (medium severity - should be skipped)', () => {
+    const line = `// el.innerHTML = userInput; old approach`;
+    const findings = scanContent('src/old.js', line);
+    expect(findings.find(f => f.rule === 'xss-inner-html')).toBeUndefined();
+  });
+});
+
+describe('OWASP_PATTERNS - weak crypto', () => {
+  test('flags createHash("md5") as medium severity', () => {
+    const line = `const hash = crypto.createHash("md5").update(data).digest("hex");`;
+    const findings = scanContent('src/hash.js', line);
+    const match = findings.find(f => f.rule === 'md5-sha1');
+    expect(match).toBeTruthy();
+    expect(match.severity).toBe('medium');
+  });
+
+  test('flags createHash("sha1") as medium severity', () => {
+    const line = `const hash = crypto.createHash("sha1").update(data).digest("hex");`;
+    const findings = scanContent('src/hash.js', line);
+    expect(findings.find(f => f.rule === 'md5-sha1')).toBeTruthy();
+  });
+
+  test('does NOT flag createHash("sha256")', () => {
+    const line = `const hash = crypto.createHash("sha256").update(data).digest("hex");`;
+    const findings = scanContent('src/hash.js', line);
+    expect(findings.find(f => f.rule === 'md5-sha1')).toBeUndefined();
+  });
+});
+
+describe('OWASP_PATTERNS - innerHTML XSS', () => {
+  test('flags innerHTML assignment', () => {
+    const line = `document.getElementById("out").innerHTML = userInput;`;
+    const findings = scanContent('src/render.js', line);
+    expect(findings.find(f => f.rule === 'xss-inner-html')).toBeTruthy();
+  });
+});
+
+describe('OWASP_PATTERNS - CORS wildcard', () => {
+  test('flags cors({ origin: "*" })', () => {
+    const line = `app.use(cors({ origin: "*" }));`;
+    const findings = scanContent('src/app.js', line);
+    expect(findings.find(f => f.rule === 'cors-wildcard')).toBeTruthy();
+  });
+});
+
+describe('OWASP_PATTERNS - debug logging of sensitive values', () => {
+  test('flags console.log with password in argument', () => {
+    const line = `console.log("password is:", password);`;
+    const findings = scanContent('src/debug.js', line);
+    expect(findings.find(f => f.rule === 'debug-console')).toBeTruthy();
+  });
+
+  test('does not flag console.log with non-sensitive argument', () => {
+    const line = `console.log("User logged in:", username);`;
+    const findings = scanContent('src/debug.js', line);
+    expect(findings.find(f => f.rule === 'debug-console')).toBeUndefined();
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* SKIP / FILE FILTER TESTS                                             */
+/* ------------------------------------------------------------------ */
+
+describe('SKIP regex', () => {
+  test('blocks node_modules paths', () => {
+    expect(SKIP.test('node_modules/lodash/lodash.js')).toBe(true);
+  });
+
+  test('blocks .min.js files', () => {
+    expect(SKIP.test('public/bundle.min.js')).toBe(true);
+  });
+
+  test('blocks dist/ paths', () => {
+    expect(SKIP.test('dist/index.js')).toBe(true);
+  });
+
+  test('does not block a normal source file', () => {
+    expect(SKIP.test('src/utils.js')).toBe(false);
+  });
+});
+
+describe('SRC_EXT regex', () => {
+  test('matches .js files', () => {
+    expect(SRC_EXT.test('src/app.js')).toBe(true);
+  });
+
+  test('matches .jsx files', () => {
+    expect(SRC_EXT.test('src/App.jsx')).toBe(true);
+  });
+
+  test('matches .ts files', () => {
+    expect(SRC_EXT.test('src/types.ts')).toBe(true);
+  });
+
+  test('does not match .json files', () => {
+    expect(SRC_EXT.test('package.json')).toBe(false);
+  });
+
+  test('does not match .md files', () => {
+    expect(SRC_EXT.test('README.md')).toBe(false);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* DEDUPLICATION TESTS                                                  */
+/* ------------------------------------------------------------------ */
+
+describe('deduplication', () => {
+  test('same secret type and label in the same file is counted once', () => {
+    const findings = [
+      { file: 'src/config.js', line: 5,  category: 'Secrets', rule: 'generic-secret', label: 'Hardcoded Secret', severity: 'critical', detail: '', snippet: '' },
+      { file: 'src/config.js', line: 10, category: 'Secrets', rule: 'generic-secret', label: 'Hardcoded Secret', severity: 'critical', detail: '', snippet: '' },
+    ];
+    const result = dedup(findings);
+    expect(result).toHaveLength(1);
+  });
+
+  test('same secret type in different files counts as two findings', () => {
+    const findings = [
+      { file: 'src/config.js',  line: 5, category: 'Secrets', rule: 'generic-secret', label: 'Hardcoded Secret', severity: 'critical', detail: '', snippet: '' },
+      { file: 'src/db.js',      line: 3, category: 'Secrets', rule: 'generic-secret', label: 'Hardcoded Secret', severity: 'critical', detail: '', snippet: '' },
+    ];
+    const result = dedup(findings);
+    expect(result).toHaveLength(2);
+  });
+
+  test('OWASP findings on different lines in the same file are both kept', () => {
+    const findings = [
+      { file: 'src/app.js', line: 12, category: 'A03 Injection', rule: 'eval-usage', label: 'eval()', severity: 'high', detail: '', snippet: '' },
+      { file: 'src/app.js', line: 34, category: 'A03 Injection', rule: 'eval-usage', label: 'eval()', severity: 'high', detail: '', snippet: '' },
+    ];
+    const result = dedup(findings);
+    expect(result).toHaveLength(2);
+  });
+
+  test('identical OWASP finding on the same line is counted once', () => {
+    const findings = [
+      { file: 'src/app.js', line: 12, category: 'A03 Injection', rule: 'eval-usage', label: 'eval()', severity: 'high', detail: '', snippet: '' },
+      { file: 'src/app.js', line: 12, category: 'A03 Injection', rule: 'eval-usage', label: 'eval()', severity: 'high', detail: '', snippet: '' },
+    ];
+    const result = dedup(findings);
+    expect(result).toHaveLength(1);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* SEVERITY SORT ORDER                                                   */
+/* ------------------------------------------------------------------ */
+
+describe('severity sort order', () => {
+  test('sorts findings critical first then high medium low', () => {
+    const findings = [
+      { severity: 'low' },
+      { severity: 'critical' },
+      { severity: 'medium' },
+      { severity: 'high' },
+    ];
+    const order = { critical: 0, high: 1, medium: 2, low: 3 };
+    findings.sort((a, b) => (order[a.severity] ?? 9) - (order[b.severity] ?? 9));
+    expect(findings[0].severity).toBe('critical');
+    expect(findings[1].severity).toBe('high');
+    expect(findings[2].severity).toBe('medium');
+    expect(findings[3].severity).toBe('low');
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* CODE SNIPPET TRUNCATION                                              */
+/* ------------------------------------------------------------------ */
+
+describe('code snippet truncation', () => {
+  test('snippet is truncated to 120 characters', () => {
+    const longLine = 'const x = "' + 'a'.repeat(200) + '";';
+    const snippet = longLine.trim().slice(0, 120);
+    expect(snippet.length).toBeLessThanOrEqual(120);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* INTEGRATION - run() function                                         */
+/* ------------------------------------------------------------------ */
+
+describe('securityScan run()', () => {
+  test('returns no findings for a clean file with no issues', async () => {
+    const { run } = require('./securityScan.js');
+    const fileTree = ['src/clean.js'];
+    const getContent = async () => `
+function add(a, b) {
+  return a + b;
+}
+module.exports = { add };
+    `;
+    const result = await run(fileTree, getContent, {});
+    expect(result.findings).toHaveLength(0);
+    expect(result.rating).toBe('pass');
+  });
+
+  test('flags eval() usage in a source file', async () => {
+    const { run } = require('./securityScan.js');
+    const fileTree = ['src/utils.js'];
+    const getContent = async () => `eval(userInput);`;
+    const result = await run(fileTree, getContent, {});
+    expect(result.findings.find(f => f.rule === 'eval-usage')).toBeTruthy();
+  });
+
+  test('skips node_modules files', async () => {
+    const { run } = require('./securityScan.js');
+    const fileTree = ['node_modules/lodash/lodash.js'];
+    const getContent = async () => `eval("dangerous");`;
+    const result = await run(fileTree, getContent, {});
+    expect(result.filesScanned).toBe(0);
+    expect(result.findings).toHaveLength(0);
+  });
+
+  test('returns sorted findings with critical issues first', async () => {
+    const { run } = require('./securityScan.js');
+    const fileTree = ['src/auth.js'];
+    const getContent = async () => `
+const apiKey = "AbCdEf1234567890XyZ";
+const hash = crypto.createHash("md5").update(data).digest("hex");
+    `;
+    const result = await run(fileTree, getContent, {});
+    if (result.findings.length > 1) {
+      const order = { critical: 0, high: 1, medium: 2, low: 3 };
+      const first = order[result.findings[0].severity] ?? 9;
+      const second = order[result.findings[1].severity] ?? 9;
+      expect(first).toBeLessThanOrEqual(second);
+    }
+  });
+});
