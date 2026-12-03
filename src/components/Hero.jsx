@@ -13,29 +13,29 @@ const TOTAL_CHARS = WORDS.reduce((s, w) => s + w.t.length, 0);
 
 const termLines = [
   { c:'#44445a', t:'$ reposcope analyse github.com/acme/checkout' },
-  { c:'#44445a', t:'→ connecting to GitHub API...' },
-  { c:'#818cf8', t:'→ stack: Node.js, Express, PostgreSQL' },
-  { c:'#44445a', t:'→ fetching 247 commits...' },
-  { c:'#22c55e', t:'→ TDD score: 78% — strong discipline' },
-  { c:'#44445a', t:'→ auditing 48 dependencies...' },
-  { c:'#f59e0b', t:'→ 1 CVE: lodash@4.17.15 (HIGH)' },
-  { c:'#22c55e', t:'→ no secrets in commit history' },
-  { c:'#38bdf8', t:'→ report ready — 2 findings' },
+  { c:'#44445a', t:'-> connecting to GitHub API...' },
+  { c:'#818cf8', t:'-> stack: Node.js, Express, PostgreSQL' },
+  { c:'#44445a', t:'-> fetching 247 commits...' },
+  { c:'#22c55e', t:'-> TDD score: 78% -- strong discipline' },
+  { c:'#44445a', t:'-> auditing 48 dependencies...' },
+  { c:'#f59e0b', t:'-> 1 CVE: lodash@4.17.15 (HIGH)' },
+  { c:'#22c55e', t:'-> no secrets in commit history' },
+  { c:'#38bdf8', t:'-> report ready -- 2 findings' },
 ];
 
 const atoms = [
-  { bg:'rgba(34,197,94,.08)',   bd:'rgba(34,197,94,.2)',   c:'#22c55e', t:'📁 src/ 142 files' },
-  { bg:'rgba(56,189,248,.08)',  bd:'rgba(56,189,248,.2)',  c:'#38bdf8', t:'🧪 tests/ 38 files' },
-  { bg:'rgba(245,158,11,.08)',  bd:'rgba(245,158,11,.2)',  c:'#f59e0b', t:'📦 package.json' },
-  { bg:'rgba(129,140,248,.08)', bd:'rgba(129,140,248,.2)', c:'#818cf8', t:'🔀 247 commits' },
-  { bg:'rgba(244,114,182,.08)', bd:'rgba(244,114,182,.2)', c:'#f472b6', t:'⚙️ workflows' },
+  { bg:'rgba(34,197,94,.08)',   bd:'rgba(34,197,94,.2)',   c:'#22c55e', t:'src/ 142 files' },
+  { bg:'rgba(56,189,248,.08)',  bd:'rgba(56,189,248,.2)',  c:'#38bdf8', t:'tests/ 38 files' },
+  { bg:'rgba(245,158,11,.08)',  bd:'rgba(245,158,11,.2)',  c:'#f59e0b', t:'package.json' },
+  { bg:'rgba(129,140,248,.08)', bd:'rgba(129,140,248,.2)', c:'#818cf8', t:'247 commits' },
+  { bg:'rgba(244,114,182,.08)', bd:'rgba(244,114,182,.2)', c:'#f472b6', t:'workflows' },
 ];
 
 const finds = [
-  { bg:'rgba(34,197,94,.1)',   bd:'rgba(34,197,94,.2)',   c:'#22c55e', t:'✓ TDD: 78%' },
-  { bg:'rgba(245,158,11,.1)',  bd:'rgba(245,158,11,.2)',  c:'#f59e0b', t:'⚠ 1 CVE found' },
-  { bg:'rgba(129,140,248,.1)', bd:'rgba(129,140,248,.2)', c:'#818cf8', t:'✓ no secrets' },
-  { bg:'rgba(56,189,248,.1)',  bd:'rgba(56,189,248,.2)',  c:'#38bdf8', t:'✓ quality: good' },
+  { bg:'rgba(34,197,94,.1)',   bd:'rgba(34,197,94,.2)',   c:'#22c55e', t:'TDD: 78%' },
+  { bg:'rgba(245,158,11,.1)',  bd:'rgba(245,158,11,.2)',  c:'#f59e0b', t:'1 CVE found' },
+  { bg:'rgba(129,140,248,.1)', bd:'rgba(129,140,248,.2)', c:'#818cf8', t:'no secrets' },
+  { bg:'rgba(56,189,248,.1)',  bd:'rgba(56,189,248,.2)',  c:'#38bdf8', t:'quality: good' },
 ];
 
 const badges = [
@@ -44,6 +44,9 @@ const badges = [
   { c:'#f59e0b', l:'Dependency Scan' },
   { c:'#f472b6', l:'AI Summary' },
 ];
+
+// sessionStorage key to track if hero animation already played this session
+const SESSION_KEY = 'heroAnimPlayed';
 
 function AnimatedWord({ word, charOffset, visChars, isGrad }) {
   return (
@@ -78,6 +81,8 @@ export default function Hero() {
   const [badgeVis, setBadgeVis] = useState([]);
   const [error,    setError]    = useState('');
   const [scanning, setScanning] = useState(false);
+  // Track whether the animation has already played once this page visit
+  const [animPlayed, setAnimPlayed] = useState(false);
 
   const secRef    = useRef(null);
   const timerRef  = useRef(null);
@@ -85,7 +90,29 @@ export default function Hero() {
   const charTimer = useRef(null);
   const loopTimer = useRef(null);
 
+  // On mount: check if animation already played this session
+  // If it did, still allow it to replay once when user comes back (navigated away and returned)
+  // We use a ref to track if this component mount is a "return visit"
+  const mountCountRef = useRef(0);
+
+  useEffect(() => {
+    mountCountRef.current += 1;
+    // On first mount of this component in this session, check sessionStorage
+    // If session key exists, it means animation played before in this session
+    // but since we just mounted (page navigation return), we clear the flag
+    // so it can play once again on this visit
+    const played = sessionStorage.getItem(SESSION_KEY);
+    if (played) {
+      // User returned to this page - clear flag so animation plays once more
+      sessionStorage.removeItem(SESSION_KEY);
+    }
+  }, []); // runs once on mount
+
   const startCharLoop = useCallback(() => {
+    // Check if animation already played this scroll-into-view event
+    const alreadyPlayed = sessionStorage.getItem(SESSION_KEY);
+    if (alreadyPlayed) return; // Don't loop if already played
+
     clearTimeout(charTimer.current);
     clearTimeout(loopTimer.current);
     setVisChars(0);
@@ -96,7 +123,9 @@ export default function Hero() {
       if (idx < TOTAL_CHARS) {
         charTimer.current = setTimeout(tick, 40);
       } else {
-        loopTimer.current = setTimeout(startCharLoop, 2800);
+        // Animation complete - mark as played so it won't loop
+        sessionStorage.setItem(SESSION_KEY, '1');
+        // Do NOT set loopTimer - animation plays once per scroll-in
       }
     };
     charTimer.current = setTimeout(tick, 80);
@@ -105,15 +134,35 @@ export default function Hero() {
   useEffect(() => {
     const obs = new IntersectionObserver(entries => {
       if (entries[0].isIntersecting) {
+        // Check if animation already played this scroll session
+        const alreadyPlayed = sessionStorage.getItem(SESSION_KEY);
         setInView(true);
-        startCharLoop();
-        setBadgeVis([]);
-        badges.forEach((_, i) => setTimeout(() => setBadgeVis(p => [...p, i]), 1100 + i * 130));
+        if (!alreadyPlayed) {
+          // Play the animation
+          startCharLoop();
+          setBadgeVis([]);
+          badges.forEach((_, i) => setTimeout(() => setBadgeVis(p => [...p, i]), 1100 + i * 130));
+        } else {
+          // Already played this session - just show everything immediately
+          setVisChars(TOTAL_CHARS);
+          setBadgeVis([0, 1, 2, 3]);
+        }
       } else {
         setInView(false);
-        clearTimeout(charTimer.current); clearTimeout(loopTimer.current);
-        clearTimeout(timerRef.current); clearTimeout(atomTimer.current);
-        setVisChars(0); setTermIdx(0); setAtomVis([]); setArrowVis(false); setFindVis([]); setBadgeVis([]);
+        clearTimeout(charTimer.current);
+        clearTimeout(loopTimer.current);
+        clearTimeout(timerRef.current);
+        clearTimeout(atomTimer.current);
+        // Don't reset visChars/badgeVis if already played - keep them visible
+        const alreadyPlayed = sessionStorage.getItem(SESSION_KEY);
+        if (!alreadyPlayed) {
+          setVisChars(0);
+          setTermIdx(0);
+          setAtomVis([]);
+          setArrowVis(false);
+          setFindVis([]);
+          setBadgeVis([]);
+        }
       }
     }, { threshold: 0.15 });
     if (secRef.current) obs.observe(secRef.current);
@@ -136,14 +185,26 @@ export default function Hero() {
     let i = 0;
     const next = () => {
       if (dead) return;
-      if (i < atoms.length) { const ci = i; setAtomVis(p => [...p, ci]); i++; atomTimer.current = setTimeout(next, 190); }
-      else setTimeout(() => {
-        if (dead) return;
-        setArrowVis(true);
-        let j = 0;
-        const nf = () => { if (dead || j >= finds.length) return; const cj = j; setFindVis(p => [...p, cj]); j++; setTimeout(nf, 150); };
-        setTimeout(nf, 260);
-      }, 160);
+      if (i < atoms.length) {
+        const ci = i;
+        setAtomVis(p => [...p, ci]);
+        i++;
+        atomTimer.current = setTimeout(next, 190);
+      } else {
+        setTimeout(() => {
+          if (dead) return;
+          setArrowVis(true);
+          let j = 0;
+          const nf = () => {
+            if (dead || j >= finds.length) return;
+            const cj = j;
+            setFindVis(p => [...p, cj]);
+            j++;
+            setTimeout(nf, 150);
+          };
+          setTimeout(nf, 260);
+        }, 160);
+      }
     };
     atomTimer.current = setTimeout(next, 750);
     return () => { dead = true; clearTimeout(atomTimer.current); };
@@ -198,7 +259,7 @@ export default function Hero() {
               {WORDS.map((w, wi) => (
                 <span key={wi}>
                   <AnimatedWord word={w.t} charOffset={wordOffsets[wi]} visChars={visChars} isGrad={w.g} />
-                  {wi < WORDS.length - 1 && '\u00A0'}
+                  {wi < WORDS.length - 1 && ' '}
                 </span>
               ))}
             </h1>
@@ -228,11 +289,11 @@ export default function Hero() {
               <button type="submit" disabled={scanning} style={{ background:'linear-gradient(135deg,#22c55e,#38bdf8)',color:'#06060e',fontSize:14,fontWeight:700,padding:'13px 28px',borderRadius:9,border:'none',cursor:scanning?'not-allowed':'pointer',whiteSpace:'nowrap',boxShadow:'0 4px 20px rgba(34,197,94,.35)',transition:'all .22s',flexShrink:0,fontFamily:"'Space Grotesk',sans-serif",opacity:scanning?0.7:1 }}
                 onMouseEnter={e => { if(!scanning){e.currentTarget.style.opacity='.88'; e.currentTarget.style.transform='translateY(-2px)'; e.currentTarget.style.boxShadow='0 8px 32px rgba(34,197,94,.5)';} }}
                 onMouseLeave={e => { e.currentTarget.style.opacity=scanning?'0.7':'1'; e.currentTarget.style.transform='none'; e.currentTarget.style.boxShadow='0 4px 20px rgba(34,197,94,.35)'; }}
-              >{scanning ? 'Starting…' : 'Analyse ↗'}</button>
+              >{scanning ? 'Starting...' : 'Analyse'}</button>
             </form>
             {error && <p style={{ fontFamily:"'IBM Plex Mono',monospace",fontSize:11,color:'#ef4444',marginBottom:6 }}>{error}</p>}
             <p style={{ fontFamily:"'IBM Plex Mono',monospace",fontSize:11,color:'#44445a',opacity:0,animation:'fu .6s 1.2s forwards' }}>
-              works with public repositories &nbsp;·&nbsp; no installation required
+              works with public repositories &nbsp;&middot;&nbsp; no installation required
             </p>
           </div>
 
@@ -242,7 +303,7 @@ export default function Hero() {
                 <span style={{ width:10,height:10,borderRadius:'50%',background:'#ef4444',display:'inline-block' }}/>
                 <span style={{ width:10,height:10,borderRadius:'50%',background:'#f59e0b',display:'inline-block' }}/>
                 <span style={{ width:10,height:10,borderRadius:'50%',background:'#22c55e',display:'inline-block' }}/>
-                <span style={{ fontFamily:"'IBM Plex Mono',monospace",fontSize:11,color:'#33334a',marginLeft:8 }}>reposcope — analysis session</span>
+                <span style={{ fontFamily:"'IBM Plex Mono',monospace",fontSize:11,color:'#33334a',marginLeft:8 }}>reposcope -- analysis session</span>
               </div>
               <div style={{ padding:18,fontFamily:"'IBM Plex Mono',monospace",fontSize:12,lineHeight:1.9,minHeight:190 }}>
                 {termLines.map((l, i) => (
@@ -254,7 +315,7 @@ export default function Hero() {
                 <div style={{ display:'flex',flexWrap:'wrap',gap:5,marginBottom:8,minHeight:26 }}>
                   {atoms.map((a,i) => (<span key={i} style={{ display:'inline-flex',alignItems:'center',fontFamily:"'IBM Plex Mono',monospace",fontSize:11,padding:'3px 8px',borderRadius:5,border:`1px solid ${a.bd}`,background:a.bg,color:a.c,opacity:atomVis.includes(i)?1:0,transform:atomVis.includes(i)?'none':'translateY(6px) scale(.92)',transition:'all .4s cubic-bezier(.34,1.56,.64,1)',whiteSpace:'nowrap' }}>{a.t}</span>))}
                 </div>
-                <div style={{ fontFamily:"'IBM Plex Mono',monospace",fontSize:11,color:'#33334a',marginBottom:7,opacity:arrowVis?1:0,transition:'opacity .4s' }}>↓ &nbsp;running analysis pipeline...</div>
+                <div style={{ fontFamily:"'IBM Plex Mono',monospace",fontSize:11,color:'#33334a',marginBottom:7,opacity:arrowVis?1:0,transition:'opacity .4s' }}>&#8595; &nbsp;running analysis pipeline...</div>
                 <div style={{ display:'flex',gap:5,flexWrap:'wrap',minHeight:24 }}>
                   {finds.map((f,i) => (<span key={i} style={{ fontFamily:"'IBM Plex Mono',monospace",fontSize:11,padding:'3px 8px',borderRadius:5,border:`1px solid ${f.bd}`,background:f.bg,color:f.c,opacity:findVis.includes(i)?1:0,transform:findVis.includes(i)?'scale(1)':'scale(.88)',transition:'all .35s cubic-bezier(.34,1.56,.64,1)',whiteSpace:'nowrap' }}>{f.t}</span>))}
                 </div>
